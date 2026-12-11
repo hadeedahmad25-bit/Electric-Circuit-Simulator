@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DC Circuit Simulator</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app">
+
+  <!-- ================= TOP BAR ================= -->
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l2-6 4 12 2-6h7"/></svg>
+      <span>DC Circuit Simulator</span>
+    </div>
+
+    <div class="top-group">
+      <button id="undo-btn" class="btn" title="Undo (Ctrl+Z)">Undo</button>
+      <button id="redo-btn" class="btn" title="Redo (Ctrl+Y)">Redo</button>
+      <button id="run-btn" class="btn run" title="Solve the circuit and start the current animation (Ctrl+Enter)">▶ Run</button>
+      <button id="stop-btn" class="btn stop" title="Stop the simulation and the animation" disabled>■ Stop</button>
+      <button id="clear-btn" class="btn" title="Remove everything from the grid">Clear</button>
+    </div>
+
+    <div class="top-group top-right">
+      <button id="save-btn" class="btn" title="Download the circuit as a file">Save</button>
+      <button id="open-btn" class="btn" title="Load a circuit file from your computer">Open</button>
+      <input id="file-input" type="file" accept=".json,application/json" hidden>
+      <div class="menu">
+        <button id="export-btn" class="btn" aria-haspopup="true" aria-expanded="false" title="Export the diagram or the calculation results">Export ▾</button>
+        <div id="export-menu" class="menu-panel narrow" hidden>
+          <p class="menu-heading">Circuit diagram</p>
+          <button class="menu-item" data-export="diagram-png"><strong>Image (PNG)</strong><span>The circuit drawing, with results if available</span></button>
+          <button class="menu-item" data-export="diagram-pdf"><strong>PDF</strong><span>The circuit drawing on one page</span></button>
+          <p class="menu-heading">Calculation results</p>
+          <button class="menu-item" data-export="report-png"><strong>Image (PNG)</strong><span>Diagram, results and analysis as one tall image</span></button>
+          <button class="menu-item" data-export="report-pdf"><strong>PDF report</strong><span>Diagram, results and analysis on A4 pages</span></button>
+        </div>
+      </div>
+      <label class="theme-picker" title="Colour theme">
+        <span>Theme</span>
+        <select id="theme-select" aria-label="Colour theme">
+          <option value="light">Light</option>
+          <option value="midnight">Midnight</option>
+          <option value="graphite">Graphite</option>
+          <option value="lavender">Lavender</option>
+          <option value="retro">Retro</option>
+          <option value="sand">Warm Sand</option>
+        </select>
+      </label>
+      <div class="menu">
+        <button id="tests-btn" class="btn accent" aria-haspopup="true" aria-expanded="false">Test circuits ▾</button>
+        <div id="tests-menu" class="menu-panel" hidden></div>
+      </div>
+    </div>
+  </header>
+
+  <!-- ================= LEFT: COMPONENTS ================= -->
+  <aside class="sidebar left">
+    <h2>Components</h2>
+    <div class="palette" id="palette">
+      <button class="tool" data-tool="select" title="Select, move and edit parts">
+        <span class="icon"><svg viewBox="0 0 40 24"><path d="M15 3v17l4-4 3 6 3-1.5-3-6h6z"/></svg></span>
+        <span class="name">Select</span><kbd>1</kbd>
+      </button>
+      <button class="tool" data-tool="vsource" title="DC voltage source">
+        <span class="icon"><svg viewBox="0 0 40 24"><path d="M2 12h14M24 12h14M16 4v16"/><path d="M24 8v8" stroke-width="4"/></svg></span>
+        <span class="name">Voltage source</span><kbd>2</kbd>
+      </button>
+      <button class="tool" data-tool="isource" title="DC current source">
+        <span class="icon"><svg viewBox="0 0 40 24"><path d="M2 12h8M30 12h8"/><circle cx="20" cy="12" r="10"/><path d="M14 12h12M22 8l4 4-4 4"/></svg></span>
+        <span class="name">Current source</span><kbd>3</kbd>
+      </button>
+      <button class="tool" data-tool="resistor" title="Resistor">
+        <span class="icon"><svg viewBox="0 0 40 24"><path d="M2 12h7l3-7 5 14 5-14 5 14 3-7h8"/></svg></span>
+        <span class="name">Resistor</span><kbd>4</kbd>
+      </button>
+      <button class="tool" data-tool="wire" title="Wire">
+        <span class="icon"><svg viewBox="0 0 40 24"><path d="M5 18h15V6h15"/><circle cx="5" cy="18" r="2" class="dot"/><circle cx="35" cy="6" r="2" class="dot"/></svg></span>
+        <span class="name">Wire</span><kbd>5</kbd>
+      </button>
+      <button class="tool" data-tool="ground" title="Ground (0 V reference)">
+        <span class="icon"><svg viewBox="0 0 40 24"><path d="M20 2v8M9 10h22M13 15h14M17 20h6"/></svg></span>
+        <span class="name">Ground</span><kbd>6</kbd>
+      </button>
+      <button class="tool" data-tool="voltmeter" title="Voltmeter: measures the voltage between two points">
+        <span class="icon"><svg viewBox="0 0 40 24"><path d="M2 12h8M30 12h8"/><circle cx="20" cy="12" r="10"/><text x="20" y="16.5" text-anchor="middle">V</text></svg></span>
+        <span class="name">Voltmeter</span><kbd>7</kbd>
+      </button>
+      <button class="tool" data-tool="ammeter" title="Ammeter: measures the current through itself (place it in series)">
+        <span class="icon"><svg viewBox="0 0 40 24"><path d="M2 12h8M30 12h8"/><circle cx="20" cy="12" r="10"/><text x="20" y="16.5" text-anchor="middle">A</text></svg></span>
+        <span class="name">Ammeter</span><kbd>8</kbd>
+      </button>
+      <button class="tool danger" data-tool="delete" title="Click a part to delete it">
+        <span class="icon"><svg viewBox="0 0 40 24"><path d="M14 4l12 16M26 4L14 20"/></svg></span>
+        <span class="name">Delete</span><kbd>9</kbd>
+      </button>
+    </div>
+
+    <h2>Shortcuts</h2>
+    <dl class="shortcuts">
+      <div><dt>R</dt><dd>Rotate selected</dd></div>
+      <div><dt>F</dt><dd>Flip polarity / direction</dd></div>
+      <div><dt>Del</dt><dd>Delete selected</dd></div>
+      <div><dt>Esc</dt><dd>Cancel / back to Select</dd></div>
+      <div><dt>Space + drag</dt><dd>Pan the grid</dd></div>
+      <div><dt>Wheel</dt><dd>Zoom</dd></div>
+    </dl>
+  </aside>
+
+  <!-- ================= MIDDLE: WORKSPACE ================= -->
+  <main class="workspace" id="workspace">
+    <svg id="board" tabindex="0" role="img" aria-label="Circuit workspace">
+      <defs>
+        <pattern id="grid-pattern" patternUnits="userSpaceOnUse" width="50" height="50">
+          <circle id="grid-dot" cx="25" cy="25" r="1.4" class="grid-dot"></circle>
+        </pattern>
+      </defs>
+      <rect id="grid-bg" width="100%" height="100%" fill="url(#grid-pattern)"></rect>
+      <g id="world">
+        <g id="layer-parts"></g>
+        <g id="layer-anim"></g>
+        <g id="layer-badges"></g>
+        <g id="layer-overlay"></g>
+      </g>
+    </svg>
+
+    <div class="canvas-controls">
+      <button id="zoom-in" class="btn small" title="Zoom in">+</button>
+      <button id="zoom-out" class="btn small" title="Zoom out">−</button>
+      <button id="zoom-fit" class="btn small" title="Fit the circuit in view">Fit</button>
+    </div>
+    <div id="hint" class="hint"></div>
+  </main>
+
+  <!-- ================= RIGHT: PROPERTIES / RESULTS / OPTIONS ================= -->
+  <aside class="sidebar right">
+    <div class="tabs" role="tablist">
+      <button class="tab" data-tab="props" role="tab">Properties</button>
+      <button class="tab" data-tab="results" role="tab">Results</button>
+      <button class="tab" data-tab="analysis" role="tab">Analysis</button>
+      <button class="tab" data-tab="options" role="tab">Options</button>
+    </div>
+
+    <section id="tab-props" class="tab-panel"><div id="props"></div></section>
+    <section id="tab-results" class="tab-panel" hidden><div id="results"></div></section>
+    <section id="tab-analysis" class="tab-panel" hidden><div id="analysis"></div></section>
+    <section id="tab-options" class="tab-panel" hidden>
+      <h3>Simulation</h3>
+      <label class="check"><input type="checkbox" id="opt-auto"> Keep running after edits (live update)</label>
+      <label class="check"><input type="checkbox" id="opt-labels" checked> Show node voltages on the grid</label>
+      <label class="check"><input type="checkbox" id="opt-junctions"> Show current division at junctions</label>
+      <label class="check"><input type="checkbox" id="opt-grid" checked> Show grid</label>
+      <h3>View and circuit</h3>
+      <div class="button-row">
+        <button id="opt-fit" class="btn">Fit view</button>
+        <button id="opt-reset-view" class="btn">Reset view</button>
+        <button id="opt-example" class="btn">Reset example</button>
+      </div>
+      <h3>Notes</h3>
+      <ul class="notes">
+        <li>Wires, components and meters connect only at their end points.</li>
+        <li>Voltage source: the long plate (+) is the first point you click.</li>
+        <li>Current source: the arrow shows the direction of the current.</li>
+        <li>Ammeters go in series: place one on top of a wire to replace it. Voltmeters go across two points.</li>
+        <li>Values accept notation such as 4.7k, 10m, 2.2u or 1e3.</li>
+        <li>Run solves the circuit and starts the animation; Stop ends it and keeps the results.</li>
+        <li>Exports use a white, print-friendly palette whatever theme is active.</li>
+      </ul>
+    </section>
+  </aside>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>
