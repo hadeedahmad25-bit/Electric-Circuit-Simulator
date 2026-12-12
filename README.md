@@ -29,7 +29,7 @@ the results in one workspace.
 2.  Open the project folder.
 3.  Open `index.html` in a modern web browser.
 
-No build step is required.
+No build step or installation is required.
 
 ## Project files
 
