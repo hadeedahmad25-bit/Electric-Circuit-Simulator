@@ -16,7 +16,7 @@ the results in one workspace.
 -   Use built-in example circuits to test the simulator.
 -   Run and stop the current-flow animation.
 -   View circuit analysis, including KCL and KVL checks, power analysis,
-    current division and solver steps.
+    current division and node solver equations.
 -   View V-I graphs for supported components.
 -   Save and load circuit files.
 -   Export circuit diagrams and calculation reports as images or PDFs.
@@ -29,7 +29,7 @@ the results in one workspace.
 2.  Open the project folder.
 3.  Open `index.html` in a modern web browser.
 
-No build step or installation is required.
+No build step or installation required.
 
 ## Project files
 
