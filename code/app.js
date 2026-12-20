@@ -1,12 +1,12 @@
 /* ==========================================================
    DC Circuit Simulator - app.js
 
-   1  Constants and helpers
+   1  Constants, helpers and display units
    2  Solver            (pure maths: no DOM, can run in Node)
-   2b Analysis          (pure: current division, KCL/KVL, power, V-I data, nodal steps)
+   2b Analysis          (pure: KCL/KVL, power, V-I data, nodal steps)
    3  Test circuits     (10 built-in circuits with hand-calculated answers)
    4  State, history, save/load
-   5  Drawing           (camera, SVG layers, symbols, particle animation)
+   5  Drawing           (camera, symbols, SVG layers, particle animation)
    6  Panels            (properties, results, analysis, graphs, themes, menus)
    7  Interaction       (pointer, keyboard, buttons)
    7b Export            (PNG and PDF of the diagram and the report)
@@ -16,24 +16,66 @@
 
 
 /* ==========================================================
-   1. CONSTANTS AND HELPERS
+   1. CONSTANTS, HELPERS AND DISPLAY UNITS
    ========================================================== */
 const GRID = 50;                                   // world pixels between grid points
-const ELEMENT_TYPES = ['vsource', 'isource', 'resistor', 'voltmeter', 'ammeter'];
+
+/* Parts that take part in the circuit equations (wires and grounds are handled separately) */
+const ELEMENT_TYPES = ['vsource', 'isource', 'resistor', 'lamp', 'switch', 'diode', 'opamp', 'voltmeter', 'ammeter'];
 const ALL_TYPES = [...ELEMENT_TYPES, 'wire', 'ground'];
-const TWO_TERMINAL = [...ELEMENT_TYPES, 'wire'];
+const CIRCUIT_TYPES = ['vsource', 'isource', 'resistor', 'lamp', 'switch', 'diode', 'opamp'];   // everything except the meters
 
 const TYPE_LABEL = {
-  vsource: 'Voltage source', isource: 'Current source', resistor: 'Resistor',
-  wire: 'Wire', ground: 'Ground', voltmeter: 'Voltmeter', ammeter: 'Ammeter',
+  vsource: 'Voltage source', isource: 'Current source', resistor: 'Resistor', lamp: 'Lamp', switch: 'Switch',
+  diode: 'Diode', opamp: 'Op-amp', wire: 'Wire', ground: 'Ground', voltmeter: 'Voltmeter', ammeter: 'Ammeter',
 };
-const NAME_PREFIX = { vsource: 'V', isource: 'I', resistor: 'R', voltmeter: 'VM', ammeter: 'A' };
-const VALUE_UNIT = { vsource: 'V', isource: 'A', resistor: 'Ω' };
-const DEFAULT_VALUE = { vsource: 12, isource: 0.01, resistor: 1000 };
+const NAME_PREFIX = {
+  vsource: 'V', isource: 'I', resistor: 'R', lamp: 'L', switch: 'S', diode: 'D', opamp: 'U', voltmeter: 'VM', ammeter: 'A',
+};
 const FLIP_LABEL = {
-  vsource: 'Reverse polarity', isource: 'Reverse direction',
-  voltmeter: 'Swap + / − terminals', ammeter: 'Reverse direction',
+  vsource: 'Reverse polarity', isource: 'Reverse direction', diode: 'Reverse diode',
+  voltmeter: 'Swap + / − terminals', ammeter: 'Reverse direction', opamp: 'Swap + / − inputs',
 };
+
+/* Editable numeric properties. key = field on the part, q = quantity (base unit).
+   A switch has one extra boolean property, `closed`. */
+const PROPS = {
+  vsource: [{ key: 'value', label: 'Voltage', q: 'V', def: 12, example: '12, 5m, 1.5' }],
+  isource: [{ key: 'value', label: 'Current', q: 'A', def: 0.01, example: '10m, 250u, 2' }],
+  resistor: [{ key: 'value', label: 'Resistance', q: 'Ω', def: 1000, positive: true, note: 'Use a wire for a 0 Ω connection.', example: '1k, 4.7k, 2.2M' }],
+  lamp: [
+    { key: 'value', label: 'Resistance', q: 'Ω', def: 100, positive: true, example: '100, 47, 1.2k' },
+    { key: 'rating', label: 'Rated power', q: 'W', def: 1, positive: true, example: '0.5, 1, 2.5' },
+  ],
+  diode: [{ key: 'value', label: 'Forward voltage Vf', q: 'V', def: 0.7, nonNegative: true, example: '0.7, 0.3, 0' }],
+  opamp: [
+    { key: 'vmax', label: 'Positive output limit', q: 'V', def: 12, example: '12, 5, 15' },
+    { key: 'vmin', label: 'Negative output limit', q: 'V', def: -12, example: '-12, 0, -5' },
+  ],
+};
+const PART_FIELDS = ['value', 'rating', 'closed', 'vmax', 'vmin'];     // every field a part can carry besides its points and name
+const MAX_VALUE = 1e12;
+
+function defaultProps(type) {
+  const out = {};
+  for (const def of PROPS[type] || []) out[def.key] = def.def;
+  if (type === 'switch') out.closed = true;
+  return out;
+}
+
+/* Returns a message if the part's properties are not usable, otherwise '' */
+function propError(type, part) {
+  for (const def of PROPS[type] || []) {
+    const v = part[def.key];
+    if (typeof v !== 'number' || !Number.isFinite(v)) return `${def.label} is not a valid number.`;
+    if (Math.abs(v) > MAX_VALUE) return `${def.label} is too large.`;
+    if (def.positive && !(v > 0)) return `${def.label} must be greater than 0.${def.note ? ` ${def.note}` : ''}`;
+    if (def.nonNegative && v < 0) return `${def.label} cannot be negative.`;
+  }
+  if (type === 'opamp' && !(part.vmax > part.vmin)) return 'The positive output limit must be greater than the negative output limit.';
+  if (type === 'switch' && typeof part.closed !== 'boolean') return 'The switch state must be open or closed.';
+  return '';
+}
 
 const NAME_PATTERN = /^[^\s<>&"'`]{1,12}$/;
 const FILE_FORMAT = 'dc-circuit-simulator';
@@ -44,10 +86,31 @@ const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const samePoint = (p, q) => p.x === q.x && p.y === q.y;
 const isAligned = (p, q) => p.x === q.x || p.y === q.y;
 const pointKey = (p) => `${p.x},${p.y}`;
+const pinsOf = (part) => (part.c ? [part.a, part.b, part.c] : part.b ? [part.a, part.b] : [part.a]);
 
 function escapeHtml(text) {
   return String(text).replace(/[&<>"']/g, (c) => (
     { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+/* ---- display units ----
+   These preferences only change how numbers are WRITTEN. The solver always works in
+   base SI units (V, A, Ω, W) and never sees them. */
+const UNIT_CHOICES = {
+  V: ['V', 'mV', 'µV'],
+  A: ['A', 'mA', 'µA'],
+  'Ω': ['Ω', 'kΩ', 'MΩ'],
+  W: ['W', 'mW', 'µW'],
+};
+const UNIT_FACTOR = {
+  V: 1, mV: 1e-3, 'µV': 1e-6, A: 1, mA: 1e-3, 'µA': 1e-6,
+  'Ω': 1, 'kΩ': 1e3, 'MΩ': 1e6, W: 1, mW: 1e-3, 'µW': 1e-6,
+};
+const UNIT_QUANTITY = { V: 'Voltage', A: 'Current', 'Ω': 'Resistance', W: 'Power' };
+const unitPrefs = { V: 'auto', A: 'auto', 'Ω': 'auto', W: 'auto' };      // base unit -> 'auto' or one of UNIT_CHOICES
+
+function setUnitPref(base, choice) {
+  unitPrefs[base] = choice !== 'auto' && (UNIT_CHOICES[base] || []).includes(choice) ? choice : 'auto';
 }
 
 /* ---- engineering notation ---- */
@@ -62,28 +125,54 @@ function scaleSI(value) {
   return SI_STEPS.find(([factor]) => abs >= factor) || SI_STEPS[SI_STEPS.length - 1];
 }
 
-/* 0.006 -> "6 mA"  (for display) */
+/* 4 significant digits, written without an exponent unless the number is extreme */
+function numberText(x, digits = 4) {
+  if (x === 0) return '0';
+  const abs = Math.abs(x);
+  const text = abs >= 1e-6 && abs < 1e12
+    ? String(parseFloat(x.toPrecision(digits)))
+    : parseFloat(x.toPrecision(digits)).toExponential().replace('e+', 'e');
+  return text.replace('-', '−');
+}
+
+/* 0.006 -> "6 mA"  (for display; honours the unit preferences) */
 function formatSI(value, unit) {
   if (value === null || value === undefined || Number.isNaN(value)) return '—';
   if (!Number.isFinite(value)) return `${value < 0 ? '−' : ''}∞ ${unit}`;
+  const pref = unitPrefs[unit];
+  if (pref && pref !== 'auto') return `${numberText(value / UNIT_FACTOR[pref])} ${pref}`;
   if (value === 0) return `0 ${unit}`;
   const [factor, prefix] = scaleSI(value);
-  const text = String(parseFloat((value / factor).toPrecision(4))).replace('-', '−');
-  return `${text} ${prefix}${unit}`;
+  return `${numberText(value / factor)} ${prefix}${unit}`;
+}
+
+/* Text with embedded numbers, written {value|unit}, e.g. "I = {0.006|A}". The numbers are
+   formatted when the text is shown, so they follow the unit preferences. */
+function tokenText(text) {
+  return String(text).replace(/\{(-?[0-9.]+(?:e-?\d+)?)\|([VAΩW])\}/g, (_, n, unit) => formatSI(Number(n), unit));
 }
 
 /* 1000 -> "1k"  (for editing; parseValue reads it back) */
 function formatPlain(value) {
   if (value === 0) return '0';
+  const abs = Math.abs(value);
+  if (abs >= 0.1 && abs < 1000) return String(parseFloat(value.toPrecision(6)));
   const [factor, prefix] = scaleSI(value);
   return `${parseFloat((value / factor).toPrecision(6))}${prefix === 'µ' ? 'u' : prefix}`;
+}
+
+/* The text shown in a property field: "1k" with automatic units, or "1 kΩ" with a chosen unit */
+function formatEdit(value, unit) {
+  const pref = unitPrefs[unit];
+  if (pref && pref !== 'auto') return `${parseFloat((value / UNIT_FACTOR[pref]).toPrecision(6))} ${pref}`;
+  return formatPlain(value);
 }
 
 /* "4.7k", "10 mA", "2.2u", "1e3", "5 V"  ->  number (NaN if it cannot be read) */
 function parseValue(text) {
   const m = /^\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)\s*([A-Za-zµμΩ]*)\s*$/.exec(String(text));
   if (!m) return NaN;
-  const suffix = m[2].replace(/(ohms?|Ω|V|A)$/, '');
+  const suffix = m[2].replace(/(ohms?|Ω|V|A|W)$/, '');
   if (!(suffix in SI_PARSE)) return NaN;
   const value = parseFloat(m[1]) * SI_PARSE[suffix];
   return Number.isFinite(value) ? value : NaN;
@@ -92,12 +181,12 @@ function parseValue(text) {
 
 /* ==========================================================
    2. SOLVER
-   Input : array of parts { id, type, name, value, a:{x,y}, b:{x,y} }
+   Input : array of parts { id, type, name, a:{x,y}, b:{x,y}, c?:{x,y}, value, ... }
    Output: { ok:true, nodes, branches, ... }  or  { ok:false, error }
 
    Method: Modified Nodal Analysis (MNA)
      unknowns = voltage of every node except ground
-              + one current for every voltage source and ammeter
+              + one current for every "voltage-defined" part
      We build  A x = z  and solve it by LU decomposition.
 
    Sign conventions (used everywhere, including the UI):
@@ -106,7 +195,28 @@ function parseValue(text) {
      power of a part    = voltage * current  (positive = absorbs, negative = supplies)
      voltage source     : a is the + terminal
      current source     : the arrow points from a to b (it pushes current into b)
+     diode              : a is the anode, b the cathode
+     op-amp             : a = non-inverting input (+), b = inverting input (-), c = output.
+                          Its branch runs from the OUTPUT node to GND, so voltage = V(out)
+                          and a negative current / power means the op-amp delivers it.
+
+   Device models (all DC, all piecewise linear, nothing else is hidden):
+     resistor   V = I R
+     lamp       a resistor of fixed resistance R. The rated power only sets the brightness
+                (P / rating) and an overload warning. Filament heating is not modelled.
+     switch     closed: ideal short, V = 0 for any current.  open: ideal open circuit, I = 0.
+     diode      constant-voltage-drop model. Conducting: V = Vf and I >= 0. Blocking: I = 0
+                and V <= Vf. No series resistance, no reverse breakdown.
+     op-amp     ideal: infinite gain, zero input current, zero output resistance, no offset.
+                  linear     V(+) = V(-)   while vmin <= Vout <= vmax
+                  saturated  Vout = vmax (needs V(+) >= V(-)) or Vout = vmin (needs V(+) <= V(-))
+                The supply pins are not drawn; the output limits stand in for the rails, and
+                the output current is not limited.
+     The diode and op-amp states are found by iteration: guess the states, solve the linear
+     circuit, flip the state that is violated the most, repeat until every device is consistent.
    ========================================================== */
+const SINGULAR_MESSAGE = 'This circuit has no unique solution. Check for voltage sources in parallel, a conducting diode directly across an ideal voltage source, an op-amp output forced by another source, or parts of the circuit with no connection to ground.';
+
 function solveCircuit(parts) {
   const fail = (error) => ({ ok: false, error });
   const warnings = [];
@@ -123,11 +233,8 @@ function solveCircuit(parts) {
     return fail('No ground found. Place a ground symbol: it sets the 0 V reference node.');
   }
   for (const el of elements) {
-    if (!(el.type in VALUE_UNIT)) continue;
-    if (typeof el.value !== 'number' || !Number.isFinite(el.value)) return fail(`${el.name} has an invalid value.`);
-    if (el.type === 'resistor' && !(el.value > 0)) {
-      return fail(`${el.name} must have a resistance greater than 0 Ω. Use a wire for a 0 Ω connection.`);
-    }
+    const problem = propError(el.type, el);
+    if (problem) return fail(`${el.name}: ${problem}`);
   }
 
   /* --- Step 2: join grid points into electrical nodes (union-find) --- */
@@ -161,19 +268,39 @@ function solveCircuit(parts) {
   }
   nodeIdOf(grounds[0].a);                                   // node 0 = GND
 
-  // The netlist: every element with the node ids of its two terminals
+  /* The netlist: every element with the node ids of its terminals.
+     a/b are the two terminals; an op-amp is a branch from its output node (a) to GND (b),
+     and keeps its input nodes in p (+) and n (-). */
   const netlist = elements.map((el) => {
-    const item = { part: el, type: el.type, name: el.name, value: el.value, a: nodeIdOf(el.a), b: nodeIdOf(el.b) };
-    nodes[item.a].touched.push(el.type);
-    nodes[item.b].touched.push(el.type);
+    const item = { part: el, type: el.type, name: el.name, value: el.value };
+    if (el.type === 'opamp') {
+      item.p = nodeIdOf(el.a);
+      item.n = nodeIdOf(el.b);
+      item.out = nodeIdOf(el.c);
+      item.a = item.out;
+      item.b = 0;
+      item.vmax = el.vmax;
+      item.vmin = el.vmin;
+      item.state = 'lin';
+      nodes[item.p].touched.push('opamp-in');
+      nodes[item.n].touched.push('opamp-in');
+      nodes[item.out].touched.push('opamp-out');
+      return item;
+    }
+    item.a = nodeIdOf(el.a);
+    item.b = nodeIdOf(el.b);
+    if (el.type === 'switch') item.closed = el.closed;
+    if (el.type === 'lamp') item.rating = el.rating;
+    if (el.type === 'diode') { item.vf = el.value; item.state = 'off'; }
+    nodes[item.a].touched.push(el.type === 'switch' && !el.closed ? 'openswitch' : el.type);
+    nodes[item.b].touched.push(el.type === 'switch' && !el.closed ? 'openswitch' : el.type);
     return item;
   });
 
   // Remember which grid points belong to each node (for labels)
   const seen = new Set();
   for (const part of parts) {
-    for (const p of [part.a, part.b]) {
-      if (!p) continue;
+    for (const p of pinsOf(part)) {
       const key = pointKey(p);
       const id = nodeIdByRoot.get(find(key));
       if (id !== undefined && !seen.has(key)) {
@@ -185,106 +312,247 @@ function solveCircuit(parts) {
 
   /* --- Step 3: element-specific checks --- */
   for (const el of netlist) {
-    if (el.a !== el.b) continue;
-    if (el.type === 'vsource') {
-      return fail(`${el.name} is short-circuited: both terminals are on the same node.`);
+    if (el.type === 'opamp') {
+      if (el.p === el.n) warnings.push(`${el.name} has both inputs on the same node, so its output depends only on its limits.`);
+      continue;
     }
-    if (el.type === 'resistor') warnings.push(`${el.name} is bypassed by a wire (both ends on the same node), so no current flows through it.`);
-    if (el.type === 'isource') warnings.push(`${el.name} has both terminals on the same node, so it has no effect on the circuit.`);
-    if (el.type === 'ammeter') warnings.push(`${el.name} is not in series with anything (both terminals on the same node), so it reads 0 A.`);
-    if (el.type === 'voltmeter') warnings.push(`${el.name} has both terminals on the same node, so it reads 0 V.`);
+    if (el.a !== el.b) continue;
+    switch (el.type) {
+      case 'vsource': return fail(`${el.name} is short-circuited: both terminals are on the same node.`);
+      case 'resistor': warnings.push(`${el.name} is bypassed by a wire (both ends on the same node), so no current flows through it.`); break;
+      case 'lamp': warnings.push(`${el.name} is bypassed by a wire (both ends on the same node), so it stays dark.`); break;
+      case 'isource': warnings.push(`${el.name} has both terminals on the same node, so it has no effect on the circuit.`); break;
+      case 'switch': warnings.push(`${el.name} has both terminals on the same node, so it has no effect on the circuit.`); break;
+      case 'diode': warnings.push(`${el.name} is bypassed by a wire (both ends on the same node), so no current flows through it.`); break;
+      case 'ammeter': warnings.push(`${el.name} is not in series with anything (both terminals on the same node), so it reads 0 A.`); break;
+      case 'voltmeter': warnings.push(`${el.name} has both terminals on the same node, so it reads 0 V.`); break;
+      default: break;
+    }
   }
 
-  // Loops made only of voltage sources / ammeters have no unique solution
+  // Loops made only of ideal voltage sources, ammeters and closed switches have no unique solution
+  const isIdealV = (el) => el.type === 'vsource' || el.type === 'ammeter' || (el.type === 'switch' && el.closed);
   const vParent = nodes.map((_, i) => i);
   const vFind = (i) => {
     while (vParent[i] !== i) { vParent[i] = vParent[vParent[i]]; i = vParent[i]; }
     return i;
   };
   for (const el of netlist) {
-    if ((el.type !== 'vsource' && el.type !== 'ammeter') || el.a === el.b) continue;
+    if (!isIdealV(el) || el.a === el.b) continue;
     const ra = vFind(el.a);
     const rb = vFind(el.b);
     if (ra === rb) {
-      return fail(`${el.name} is in parallel with, or forms a loop with, other ideal voltage sources or ammeters. The currents are not uniquely defined. Add a resistor in series or remove one of them.`);
+      return fail(`${el.name} is in parallel with, or forms a loop with, other ideal voltage sources, ammeters or closed switches, so a voltage source would be short-circuited and the currents are not defined. Add a resistor in series, open the switch or remove one of them.`);
     }
     vParent[ra] = rb;
   }
 
-  // Every node must reach ground through resistors, voltage sources or ammeters
-  const adjacent = nodes.map(() => []);
-  for (const el of netlist) {
-    if (el.type === 'resistor' || el.type === 'vsource' || el.type === 'ammeter') {
-      adjacent[el.a].push(el.b);
-      adjacent[el.b].push(el.a);
+  /* --- Step 4: build and solve the linear system for one set of device states --- */
+  const diodes = netlist.filter((el) => el.type === 'diode' && el.a !== el.b);
+  const amps = netlist.filter((el) => el.type === 'opamp');
+
+  /* `leak` adds a 1 TΩ leak across every blocking diode. It is used only to judge whether a blocking diode
+     is really blocking when one of its terminals would otherwise float (e.g. between two series diodes);
+     the reported solution never includes it. */
+  function attempt(leak = false) {
+    // Which nodes are tied to ground by something that conducts in the current states?
+    const adjacent = nodes.map(() => []);
+    const link = (x, y) => { adjacent[x].push(y); adjacent[y].push(x); };
+    for (const el of netlist) {
+      if (el.type === 'resistor' || el.type === 'lamp' || el.type === 'vsource' || el.type === 'ammeter') link(el.a, el.b);
+      else if (el.type === 'switch' && el.closed) link(el.a, el.b);
+      else if (el.type === 'diode' && (el.state === 'on' || (leak && el.state === 'off'))) link(el.a, el.b);
+      else if (el.type === 'opamp') link(el.out, 0);            // the output node is driven by the op-amp
     }
-  }
-  const reached = new Set([0]);
-  const stack = [0];
-  while (stack.length > 0) {
-    for (const next of adjacent[stack.pop()]) {
-      if (!reached.has(next)) { reached.add(next); stack.push(next); }
+    const reached = new Set([0]);
+    const stack = [0];
+    while (stack.length > 0) {
+      for (const next of adjacent[stack.pop()]) {
+        if (!reached.has(next)) { reached.add(next); stack.push(next); }
+      }
     }
+
+    const index = new Array(nodes.length).fill(-1);       // node id -> matrix row (-1 = ground or unconnected)
+    let N = 0;
+    nodes.forEach((n) => { if (n.id !== 0 && reached.has(n.id)) index[n.id] = N++; });
+
+    const vDefined = netlist.filter((el) => {
+      if (el.type === 'opamp') return true;
+      if (el.a === el.b) return false;
+      return el.type === 'vsource' || el.type === 'ammeter' || (el.type === 'switch' && el.closed) || (el.type === 'diode' && el.state === 'on');
+    });
+    const size = N + vDefined.length;
+    const A = Array.from({ length: size }, () => new Array(size).fill(0));
+    const z = new Array(size).fill(0);
+    const add = (r, c, v) => { if (r >= 0 && c >= 0) A[r][c] += v; };
+
+    for (const el of netlist) {
+      if (el.type === 'resistor' || el.type === 'lamp') {          // conductance stamp
+        const ia = index[el.a];
+        const ib = index[el.b];
+        const g = 1 / el.value;
+        add(ia, ia, g); add(ib, ib, g); add(ia, ib, -g); add(ib, ia, -g);
+      } else if (leak && el.type === 'diode' && el.state === 'off' && el.a !== el.b) {
+        const ia = index[el.a];
+        const ib = index[el.b];
+        add(ia, ia, 1e-12); add(ib, ib, 1e-12); add(ia, ib, -1e-12); add(ib, ia, -1e-12);
+      } else if (el.type === 'isource') {                         // takes I out of a, puts it into b
+        if (index[el.a] >= 0) z[index[el.a]] -= el.value;
+        if (index[el.b] >= 0) z[index[el.b]] += el.value;
+      }
+    }
+    vDefined.forEach((el, j) => {
+      const col = N + j;
+      if (el.type === 'opamp') {                                   // current into the output pin
+        const io = index[el.out];
+        add(io, col, 1);
+        if (el.state === 'lin') {                                  // V(+) - V(-) = 0
+          add(col, index[el.p], 1); add(col, index[el.n], -1);
+        } else {                                                   // V(out) = a fixed limit (or a probe value)
+          add(col, io, 1);
+          z[col] = el.state === 'hi' ? el.vmax : el.state === 'lo' ? el.vmin : el.probe;
+        }
+        return;
+      }
+      const ia = index[el.a];
+      const ib = index[el.b];                                      // V(a) - V(b) = E, plus the branch current in KCL
+      add(ia, col, 1); add(col, ia, 1);
+      add(ib, col, -1); add(col, ib, -1);
+      z[col] = el.type === 'vsource' ? el.value : el.type === 'diode' ? el.vf : 0;
+    });
+
+    const x = solveLinearSystem(A, z);
+    if (!x) return null;
+    return { x, A, z, index, N, vDefined, reached, size };
   }
-  const cutOff = nodes.filter((n) => !reached.has(n.id) && n.touched.some((t) => t !== 'voltmeter'));
-  if (cutOff.length > 0) {
-    const names = cutOff.map((n) => n.name).join(', ');
-    return fail(`No path to ground for node ${names}. A node that is cut off from the rest of the circuit, or held only by current sources, has no defined voltage. Connect it through a resistor or voltage source.`);
+
+  /* --- Step 5: find consistent diode and op-amp states --- */
+  let sol = null;
+  let iterations = 0;
+  const limit = 30 + 15 * (diodes.length + 2 * amps.length);
+  for (; iterations < limit; iterations++) {
+    sol = attempt();
+
+    if (!sol) {                                                  // singular: an op-amp without feedback cannot stay linear
+      const lin = amps.filter((a) => a.state === 'lin');
+      if (lin.length === 0) return fail(SINGULAR_MESSAGE);
+      let fixed = null;
+      for (const cand of lin) {
+        cand.state = 'hi';
+        if (attempt()) { fixed = cand; break; }
+        cand.state = 'lin';
+      }
+      const chosen = fixed || lin[0];
+      chosen.state = 'hi';
+      chosen.locked = true;                                      // it can only be saturated high or low from now on
+      continue;
+    }
+
+    const { x, index, N, vDefined } = sol;
+    const V = (id) => (id === 0 ? 0 : index[id] >= 0 ? sol.x[index[id]] : NaN);
+    const vScale = Math.max(1e-9, ...nodes.map((n) => Math.abs(V(n.id))).filter(Number.isFinite));
+    let iScale = 1e-12;
+    vDefined.forEach((el, j) => { iScale = Math.max(iScale, Math.abs(x[N + j])); });
+    netlist.forEach((el) => {
+      if (el.type === 'resistor' || el.type === 'lamp') iScale = Math.max(iScale, Math.abs((V(el.a) - V(el.b)) / el.value) || 0);
+      else if (el.type === 'isource') iScale = Math.max(iScale, Math.abs(el.value));
+    });
+    const tolV = 1e-9 * vScale + 1e-12;
+    const tolI = 1e-9 * iScale + 1e-18;
+
+    const violations = [];
+    let leakSol;
+    for (const d of diodes) {
+      if (d.state === 'on') {
+        const i = x[N + vDefined.indexOf(d)];
+        if (i < -tolI) violations.push({ el: d, to: 'off', severity: Math.abs(i) / iScale });
+      } else {
+        let vd = V(d.a) - V(d.b);
+        if (!Number.isFinite(vd)) {                              // a terminal floats: judge it with the leak model
+          if (leakSol === undefined) leakSol = attempt(true);
+          if (leakSol) {
+            const lv = (id) => (id === 0 ? 0 : leakSol.index[id] >= 0 ? leakSol.x[leakSol.index[id]] : NaN);
+            vd = lv(d.a) - lv(d.b);
+          }
+        }
+        if (Number.isFinite(vd) && vd > d.vf + tolV) violations.push({ el: d, to: 'on', severity: (vd - d.vf) / vScale });
+      }
+    }
+    for (const u of amps) {
+      const vout = V(u.out);
+      const dv = V(u.p) - V(u.n);
+      if (u.state === 'lin') {
+        if (vout > u.vmax + tolV) violations.push({ el: u, to: 'hi', severity: (vout - u.vmax) / vScale });
+        else if (vout < u.vmin - tolV) violations.push({ el: u, to: 'lo', severity: (u.vmin - vout) / vScale });
+      } else if (u.state === 'hi' && dv < -tolV) {
+        violations.push({ el: u, to: u.locked ? 'lo' : 'lin', severity: Math.abs(dv) / vScale });
+      } else if (u.state === 'lo' && dv > tolV) {
+        violations.push({ el: u, to: u.locked ? 'hi' : 'lin', severity: Math.abs(dv) / vScale });
+      }
+    }
+    if (violations.length === 0) break;
+    violations.sort((p, q) => q.severity - p.severity);
+    violations[0].el.state = violations[0].to;
+    sol = null;
+  }
+  if (!sol) {
+    return fail('The diode and op-amp states did not settle on a consistent solution. The circuit may be unstable or may not have a unique DC operating point.');
+  }
+
+  const { x, index, N, vDefined, reached } = sol;
+  const V = (id) => (id === 0 ? 0 : index[id] >= 0 ? x[index[id]] : NaN);
+
+  /* --- Step 6: reject circuits whose answer would be ambiguous or misleading --- */
+  for (const n of nodes) {
+    if (reached.has(n.id)) continue;
+    const kinds = n.touched.filter((t) => t !== 'voltmeter');
+    const strict = kinds.filter((t) => !['openswitch', 'diode', 'resistor', 'lamp'].includes(t));   // diodes here are blocking
+    if (strict.length > 0) {
+      return fail(`No path to ground for node ${n.name}. A node that is cut off from the rest of the circuit, or held only by current sources, op-amp inputs or blocking devices, has no defined voltage. Connect it through a resistor or voltage source.`);
+    }
+    if (kinds.length > 0) {
+      warnings.push(`${n.name} has no conducting path to ground (it touches only resistors, lamps, an open switch or a blocking diode), so no current flows there and its voltage is undefined and is not shown.`);
+    }
   }
   for (const el of netlist) {
     if (el.type === 'voltmeter' && (!reached.has(el.a) || !reached.has(el.b))) {
       warnings.push(`${el.name} has a terminal that is not connected to the circuit, so it has no reading.`);
     }
   }
-
-  /* --- Step 4: build the MNA system A x = z --- */
-  const index = new Array(nodes.length).fill(-1);       // node id -> matrix row (-1 = ground or unused)
-  let N = 0;
-  nodes.forEach((n) => { if (n.id !== 0 && reached.has(n.id)) index[n.id] = N++; });
-
-  const vDefined = netlist.filter((el) => (el.type === 'vsource' || el.type === 'ammeter') && el.a !== el.b);
-  const size = N + vDefined.length;
-  const A = Array.from({ length: size }, () => new Array(size).fill(0));
-  const z = new Array(size).fill(0);
-  const add = (r, c, v) => { if (r >= 0 && c >= 0) A[r][c] += v; };
-
-  for (const el of netlist) {
-    const ia = index[el.a];
-    const ib = index[el.b];
-    if (el.type === 'resistor') {                      // conductance stamp
-      const g = 1 / el.value;
-      add(ia, ia, g); add(ib, ib, g); add(ia, ib, -g); add(ib, ia, -g);
-    } else if (el.type === 'isource') {                // takes I out of a, puts it into b
-      if (ia >= 0) z[ia] -= el.value;
-      if (ib >= 0) z[ib] += el.value;
+  for (const u of amps) {
+    const dv = V(u.p) - V(u.n);
+    if (u.locked && Math.abs(dv) < 1e-9 * (Math.abs(V(u.out)) + 1)) {
+      return fail(`${u.name} has no feedback and its inputs are at the same voltage, so its output state is undetermined.`);
     }
   }
-  vDefined.forEach((el, j) => {                        // V(a) - V(b) = E, plus the branch current in KCL
-    const col = N + j;
-    const ia = index[el.a];
-    const ib = index[el.b];
-    add(ia, col, 1); add(col, ia, 1);
-    add(ib, col, -1); add(col, ib, -1);
-    z[col] = el.type === 'vsource' ? el.value : 0;
-  });
-
-  /* --- Step 5: solve --- */
-  const x = solveLinearSystem(A, z);
-  if (!x) {
-    return fail('This circuit has no unique solution. Check for voltage sources in parallel, or parts of the circuit with no connection to ground.');
+  // Positive feedback: nudge the output of each linear op-amp and see which way the input difference moves.
+  // A positive slope means the linear solution is unstable (a latch or Schmitt trigger), which a DC solver cannot resolve.
+  for (const u of amps.filter((a) => a.state === 'lin')) {
+    const vout = V(u.out);
+    const delta = 1e-3 * Math.max(1, Math.abs(vout));
+    u.state = 'probe';
+    u.probe = vout + delta;
+    const probed = attempt();
+    u.state = 'lin';
+    if (probed) {
+      const pv = (id) => (id === 0 ? 0 : probed.index[id] >= 0 ? probed.x[probed.index[id]] : NaN);
+      const slope = (pv(u.p) - pv(u.n)) / delta;
+      if (slope > 1e-9) {
+        return fail(`${u.name} has net positive feedback, so its linear solution is unstable and the circuit may latch high or low. Positive-feedback circuits (latches, Schmitt triggers) are not supported by this DC solver.`);
+      }
+    }
   }
 
-  /* --- Step 6: unpack results --- */
-  const voltage = nodes.map((n) => (n.id === 0 ? 0 : index[n.id] >= 0 ? x[index[n.id]] : NaN));
+  /* --- Step 7: unpack results --- */
+  const colOf = new Map(vDefined.map((el, j) => [el, N + j]));
+  const voltage = nodes.map((n) => V(n.id));
   const raw = netlist.map((el) => {
-    const v = voltage[el.a] - voltage[el.b];
+    const v = V(el.a) - V(el.b);
     let i = 0;
-    if (el.type === 'resistor') i = v / el.value;                                  // Ohm's law
+    if (el.type === 'resistor' || el.type === 'lamp') i = Number.isFinite(v) ? v / el.value : 0;   // Ohm's law (0 on a cut-off island)
     else if (el.type === 'isource') i = el.value;
-    else if (el.type === 'vsource' || el.type === 'ammeter') {
-      i = el.a === el.b ? 0 : x[N + vDefined.indexOf(el)];
-    }
-    return { el, v: el.a === el.b ? 0 : v, i };
+    else if (colOf.has(el)) i = x[colOf.get(el)];                                  // vsource, ammeter, closed switch, conducting diode, op-amp
+    return { el, v: el.a === el.b && el.type !== 'opamp' ? 0 : v, i };
   });
 
   // Remove floating-point dust (relative to the biggest value in this circuit)
@@ -292,20 +560,43 @@ function solveCircuit(parts) {
   const maxV = Math.max(0, ...finiteV);
   const maxI = Math.max(0, ...raw.map((r) => Math.abs(r.i)));
   const cleanV = (v) => (Number.isFinite(v) ? (Math.abs(v) <= 1e-12 * maxV ? 0 : v) : null);
-  const cleanI = (i) => (Math.abs(i) <= 1e-12 * maxI ? 0 : i);
-  nodes.forEach((n) => { n.voltage = cleanV(voltage[n.id]); n.solved = n.id === 0 || index[n.id] >= 0; });
+  // Currents are compared with the largest current any part could carry (also relative to the biggest
+  // resistance), so that an idle circuit reports 0 A instead of 1e-20 A of rounding dust.
+  const maxR = Math.max(0, ...netlist.filter((el) => el.type === 'resistor' || el.type === 'lamp').map((el) => el.value));
+  const currentScale = Math.max(maxI, maxR > 0 ? maxV / maxR : 0);
+  const cleanI = (i) => (Math.abs(i) <= 1e-12 * currentScale ? 0 : i);
+  nodes.forEach((n) => { n.voltage = cleanV(voltage[n.id]); n.solved = reached.has(n.id); });
 
   const branches = raw.map(({ el, v, i }) => {
     const voltageAcross = cleanV(v);
     const current = cleanI(i);
-    return {
+    const power = voltageAcross === null ? 0 : voltageAcross * current;          // absorbed (+) or supplied (-)
+    const branch = {
       partId: el.part.id, type: el.type, name: el.name, value: el.value,
-      a: el.a, b: el.b,
-      voltage: voltageAcross,
-      current,
-      power: voltageAcross === null ? 0 : voltageAcross * current,   // absorbed (+) or supplied (-)
+      a: el.a, b: el.b, voltage: voltageAcross, current, power,
     };
+    if (el.type === 'switch') branch.closed = el.closed;
+    if (el.type === 'diode') { branch.vf = el.vf; branch.state = el.a === el.b ? 'bypassed' : el.state; }
+    if (el.type === 'lamp') {
+      branch.rating = el.rating;
+      branch.brightness = power / el.rating;                                       // 1 = lit at its rated power
+    }
+    if (el.type === 'opamp') {
+      branch.vmax = el.vmax;
+      branch.vmin = el.vmin;
+      branch.mode = el.state;                                                      // 'lin', 'hi' or 'lo'
+      branch.vin = cleanV(V(el.p) - V(el.n));                                      // V(+) - V(-)
+      branch.inp = el.p;
+      branch.inn = el.n;
+    }
+    return branch;
   });
+
+  for (const b of branches) {
+    if (b.type === 'lamp' && b.brightness > 1.0000001) {
+      warnings.push(`${b.name} dissipates {${b.power}|W}, above its rated {${b.rating}|W}.`);
+    }
+  }
 
   // Power bookkeeping (supplied and absorbed must match)
   let powerSupplied = 0;
@@ -315,8 +606,10 @@ function solveCircuit(parts) {
     else powerAbsorbed += b.power;
   }
 
-  // Equivalent resistance as seen by the source: only meaningful with exactly one source
+  // Equivalent resistance as seen by the source: only meaningful for ONE source feeding a linear
+  // network (no diode or op-amp, whose V/I at one operating point is not a resistance)
   const sources = branches.filter((b) => b.type === 'vsource' || b.type === 'isource');
+  const linear = !branches.some((b) => b.type === 'diode' || b.type === 'opamp');
   let equivalentResistance = null;
   let sourceCurrent = null;
   if (sources.length === 1) {
@@ -324,20 +617,21 @@ function solveCircuit(parts) {
     const vs = Math.abs(s.voltage);
     const is = Math.abs(s.current);
     sourceCurrent = is;
-    if (is === 0) equivalentResistance = vs === 0 ? null : Infinity;
-    else equivalentResistance = vs / is;
+    if (linear) equivalentResistance = is === 0 ? (vs === 0 ? null : Infinity) : vs / is;
   }
 
   // The equations themselves, so the Analysis tab can explain the calculation
-  const labels = new Array(size);
+  const labels = new Array(sol.size);
   nodes.forEach((n) => { if (index[n.id] >= 0) labels[index[n.id]] = `V(${n.name})`; });
   vDefined.forEach((el, j) => { labels[N + j] = `I(${el.name})`; });
 
+  const devices = [...diodes, ...amps].map((el) => ({ name: el.name, type: el.type, state: el.state }));
   return {
     ok: true, nodes, branches, warnings,
     equivalentResistance, sourceCurrent, powerSupplied, powerAbsorbed,
     currentEpsilon: 1e-9 * maxI,
-    mna: { A, z, x, labels, N, size },
+    devices, iterations: iterations + 1,
+    mna: { A: sol.A, z: sol.z, x, labels, N, size: sol.size, vDefined: vDefined.map((el) => ({ name: el.name, type: el.type, state: el.state, a: el.a, b: el.b, p: el.p, n: el.n, out: el.out })) },
   };
 }
 
@@ -395,6 +689,13 @@ function solveLinearSystem(A, b) {
   return x.every(Number.isFinite) ? x : null;
 }
 
+/* Current flowing INTO a part at each of its pins (used to route the wire currents).
+   An op-amp only exchanges current at its output pin; its inputs draw none. */
+function pinCurrents(part, branch) {
+  if (part.type === 'opamp') return [[part.c, branch.current]];
+  return [[part.a, branch.current], [part.b, -branch.current]];
+}
+
 /* Current in every wire (for the animation).
    Wires are ideal, so their currents follow from KCL: components inject current into the
    wiring at their terminals, and we route it through a spanning tree of the wires. */
@@ -405,8 +706,7 @@ function computeWireFlows(parts, branches) {
   for (const br of branches) {
     const part = byId.get(br.partId);
     if (!part || !br.current) continue;
-    addInject(part.b, br.current);        // current leaves the part at b, into the wiring
-    addInject(part.a, -br.current);       // and is drawn from the wiring at a
+    for (const [pin, into] of pinCurrents(part, br)) addInject(pin, -into);      // what leaves the part enters the wiring
   }
 
   const wires = parts.filter((p) => p.type === 'wire');
@@ -450,12 +750,11 @@ function computeWireFlows(parts, branches) {
 
 /* ==========================================================
    2b. ANALYSIS  (pure: works on the output of solveCircuit)
-   Current division, KCL and KVL checks, power analysis,
-   V-I data and the step-by-step nodal explanation.
+   KCL and KVL checks, power analysis, V-I data and the
+   step-by-step nodal explanation.
    ========================================================== */
 const percentText = (fraction) => `${(fraction * 100).toFixed(1)}%`;
 const sumKey = (list, key) => list.reduce((sum, item) => sum + item[key], 0);
-const CIRCUIT_TYPES = ['vsource', 'isource', 'resistor'];        // parts that shape the circuit
 
 /* Current that LEAVES a node into a branch (negative = the branch feeds the node) */
 function leavingCurrent(branch, nodeId) {
@@ -463,29 +762,6 @@ function leavingCurrent(branch, nodeId) {
   if (branch.a === nodeId) leaving += branch.current;
   if (branch.b === nodeId) leaving -= branch.current;
   return leaving;
-}
-
-/* --- current division at junctions ---
-   A junction is a node where at least three current-carrying branches meet.
-   Every branch gets its share of the total current through the node. */
-function junctionsOf(result) {
-  const out = [];
-  for (const node of result.nodes) {
-    if (!node.solved) continue;
-    const inflows = [];
-    const outflows = [];
-    for (const b of result.branches) {
-      if (b.type === 'voltmeter' || b.a === b.b || b.current === 0 || Math.abs(b.current) <= result.currentEpsilon) continue;
-      const leaving = leavingCurrent(b, node.id);
-      if (leaving === 0) continue;
-      (leaving > 0 ? outflows : inflows).push({ name: b.name, current: Math.abs(leaving) });
-    }
-    if (inflows.length + outflows.length < 3) continue;
-    const through = Math.max(sumKey(inflows, 'current'), sumKey(outflows, 'current'));
-    [...inflows, ...outflows].forEach((f) => { f.percent = f.current / through; });
-    out.push({ node: node.id, name: node.name, total: through, inflows, outflows });
-  }
-  return out;
 }
 
 /* --- Kirchhoff's current law: the currents leaving every node add up to zero --- */
@@ -512,15 +788,23 @@ function kclOf(result) {
 
 /* --- Kirchhoff's voltage law ---
    One independent loop for every edge that is not in a spanning tree. The voltage
-   of each part is taken from its own law (R x I for resistors, E for voltage
-   sources, 0 for ammeters), so the check is independent of the node voltages. */
+   of each part is taken from its own law wherever it has one (R x I for resistors and
+   lamps, E for voltage sources, Vf for a conducting diode, 0 for ammeters and closed
+   switches, the limit for a saturated op-amp), so the check is independent of the node
+   voltages. Parts without such a law (current sources, open switches, blocking diodes,
+   a linear op-amp) use their solved voltage. */
 function kvlOf(result) {
-  const edges = result.branches.filter((b) => b.type !== 'voltmeter' && b.a !== b.b);
+  const edges = result.branches.filter((b) => b.type !== 'voltmeter' && b.a !== b.b && b.voltage !== null);
   const lawDrop = (b) => {
-    if (b.type === 'resistor') return b.current * b.value;
-    if (b.type === 'vsource') return b.value;
-    if (b.type === 'ammeter') return 0;
-    return b.voltage;                                   // current source: no law, use the solved voltage
+    switch (b.type) {
+      case 'resistor': case 'lamp': return b.current * b.value;
+      case 'vsource': return b.value;
+      case 'ammeter': return 0;
+      case 'switch': return b.closed ? 0 : b.voltage;
+      case 'diode': return b.state === 'on' ? b.vf : b.voltage;
+      case 'opamp': return b.mode === 'hi' ? b.vmax : b.mode === 'lo' ? b.vmin : b.voltage;
+      default: return b.voltage;
+    }
   };
 
   const adjacency = new Map();
@@ -583,12 +867,14 @@ function powerOf(result) {
     .map((b) => ({ name: b.name, type: b.type, power: b.power }));
   let supplied = 0;
   let absorbed = 0;
-  let resistive = 0;
-  let charging = 0;
+  let resistive = 0;                                      // resistors and lamps
+  let diodes = 0;
+  let charging = 0;                                       // sources (and op-amp outputs) that absorb power
   for (const r of rows) {
     if (r.power < 0) supplied -= r.power; else absorbed += r.power;
-    if (r.type === 'resistor') resistive += r.power;
-    else if (r.power > 0) charging += r.power;
+    if (r.type === 'resistor' || r.type === 'lamp') resistive += r.power;
+    else if (r.type === 'diode') diodes += r.power;
+    else if (r.power > 0 && (r.type === 'vsource' || r.type === 'isource' || r.type === 'opamp')) charging += r.power;
   }
   for (const r of rows) {
     r.role = r.power < 0 ? 'supplies' : r.power > 0 ? 'absorbs' : 'idle';
@@ -596,7 +882,7 @@ function powerOf(result) {
   }
   const imbalance = supplied - absorbed;
   return {
-    rows, supplied, absorbed, resistive, charging, imbalance,
+    rows, supplied, absorbed, resistive, diodes, charging, imbalance,
     efficiency: supplied > 0 ? resistive / supplied : null,
     balanced: Math.abs(imbalance) <= 1e-9 * Math.max(supplied, absorbed, 1e-18),
   };
@@ -606,7 +892,10 @@ function powerOf(result) {
 function viSpecsOf(result) {
   return result.branches
     .filter((b) => CIRCUIT_TYPES.includes(b.type))
-    .map((b) => ({ kind: 'vi', name: b.name, type: b.type, value: b.value, voltage: b.voltage, current: b.current, w: 340, h: 215 }));
+    .map((b) => ({
+      kind: 'vi', name: b.name, type: b.type, value: b.value, voltage: b.voltage, current: b.current,
+      closed: b.closed, vf: b.vf, vmax: b.vmax, vmin: b.vmin, vin: b.vin, w: 340, h: 215,
+    }));
 }
 
 /* --- step-by-step nodal analysis, written from the real matrix --- */
@@ -631,41 +920,63 @@ function matrixLines(mna) {
   });
 }
 
+const STATE_TEXT = {
+  on: 'conducting (V = Vf)', off: 'blocking (I = 0)',
+  lin: 'linear (V+ = V−)', hi: 'saturated high (Vout = upper limit)', lo: 'saturated low (Vout = lower limit)',
+};
+
 function stepsOf(result, kcl, kvl, power) {
   const { nodes, branches, mna } = result;
   const solved = nodes.filter((n) => n.solved);
   const vlabel = (id) => (id === 0 ? 'GND' : `V(${nodes[id].name})`);
   const vtext = (id) => formatSI(nodes[id].voltage, 'V');
   const real = branches.filter((b) => b.type !== 'voltmeter');
+  const defined = new Map(mna.vDefined.map((d) => [d.name, d]));        // parts that add an unknown current
   const steps = [];
 
   /* 1. nodes */
   const attached = nodes.map(() => []);
   for (const b of real) { attached[b.a].push(b.name); if (b.b !== b.a) attached[b.b].push(b.name); }
+  for (const b of real) if (b.type === 'opamp') { attached[b.inp].push(`${b.name}(+/−)`); if (b.inn !== b.inp) attached[b.inn].push(`${b.name}(+/−)`); }
   steps.push({
     title: 'Identify the nodes and choose the reference',
     text: [`Grid points joined by wires form one electrical node. This circuit has ${solved.length} nodes. GND is the 0 V reference, so ${mna.N} node voltage${mna.N === 1 ? ' is' : 's are'} unknown.`],
     mono: solved.map((n) => `${n.name.padEnd(4)} ${n.id === 0 ? '(reference, 0 V)  ' : ''}connects: ${attached[n.id].join(', ') || '-'}`),
   });
 
-  /* 2. components */
+  /* 2. components and their models */
   const compLines = branches.map((b) => {
     const ends = `${nodes[b.a].name} → ${nodes[b.b].name}`;
     switch (b.type) {
       case 'resistor': return `${b.name} = ${formatSI(b.value, 'Ω')}   (${ends})   conductance G = 1/R = ${formatSI(1 / b.value, 'S')}`;
+      case 'lamp': return `${b.name} = ${formatSI(b.value, 'Ω')} lamp   (${ends})   modelled as a resistor, G = ${formatSI(1 / b.value, 'S')}`;
       case 'vsource': return `${b.name} = ${formatSI(b.value, 'V')}   (+ at ${nodes[b.a].name}, − at ${nodes[b.b].name})   adds the unknown current I(${b.name})`;
       case 'isource': return `${b.name} = ${formatSI(b.value, 'A')}   (arrow from ${nodes[b.a].name} to ${nodes[b.b].name})   known current`;
+      case 'switch': return b.closed
+        ? `${b.name}   closed switch (${ends})   acts as a 0 V source: unknown current I(${b.name})`
+        : `${b.name}   open switch (${ends})   no connection, no current`;
+      case 'diode': return `${b.name}   diode, Vf = ${formatSI(b.vf, 'V')}   (anode ${nodes[b.a].name}, cathode ${nodes[b.b].name})   ${b.state === 'on' ? `conducting: acts as a ${formatSI(b.vf, 'V')} source, unknown current I(${b.name})` : 'blocking: no connection, no current'}`;
+      case 'opamp': return `${b.name}   ideal op-amp, output limits ${formatSI(b.vmin, 'V')} to ${formatSI(b.vmax, 'V')}   (+ ${nodes[b.inp].name}, − ${nodes[b.inn].name}, output ${nodes[b.a].name})   ${b.mode === 'lin' ? 'linear: V(+) = V(−)' : `saturated: output fixed at ${formatSI(b.mode === 'hi' ? b.vmax : b.vmin, 'V')}`}; inputs draw no current`;
       case 'ammeter': return `${b.name}   ideal ammeter, 0 V drop (${ends})   acts as a 0 V source: unknown current I(${b.name})`;
       default: return `${b.name}   ideal voltmeter between ${nodes[b.a].name} and ${nodes[b.b].name}   draws no current`;
     }
   });
   steps.push({
     title: 'List the components',
-    text: ['Each resistor contributes a conductance. Voltage sources and ammeters add one unknown current each. Current sources are known values.'],
+    text: ['Each resistor and lamp contributes a conductance. Voltage sources, ammeters, closed switches, conducting diodes and op-amp outputs add one unknown current each. Current sources are known values. Open switches and blocking diodes carry no current.'],
     mono: compLines,
   });
 
-  /* 3. equations */
+  /* 3. device states (only when the circuit has diodes or op-amps) */
+  if (result.devices.length > 0) {
+    steps.push({
+      title: 'Find the diode and op-amp states',
+      text: [`Diodes and op-amps are piecewise linear: each has a few states that are each a simple linear model. The solver guesses the states, solves, and flips the state that is violated the most. It settled after ${result.iterations} solve${result.iterations === 1 ? '' : 's'}:`],
+      mono: result.devices.map((d) => `${d.name.padEnd(5)} ${STATE_TEXT[d.state] || d.state}`),
+    });
+  }
+
+  /* 4. equations */
   const eq = [];
   for (const n of solved) {
     if (n.id === 0) continue;
@@ -676,11 +987,11 @@ function stepsOf(result, kcl, kvl, power) {
       if (b.a === b.b) continue;
       const side = b.a === n.id ? 'a' : b.b === n.id ? 'b' : null;
       if (!side) continue;
-      if (b.type === 'resistor') {
+      if (b.type === 'resistor' || b.type === 'lamp') {
         const other = side === 'a' ? b.b : b.a;
         const g = formatSI(1 / b.value, 'S');
         terms.push({ neg: false, text: other === 0 ? `${g}·${vlabel(n.id)}` : `${g}·(${vlabel(n.id)} − ${vlabel(other)})` });
-      } else if (b.type === 'vsource' || b.type === 'ammeter') {
+      } else if (defined.has(b.name)) {
         sourceTerms.push({ neg: side === 'b', text: `I(${b.name})` });
       } else if (b.type === 'isource') {
         rhs += side === 'a' ? -b.value : b.value;
@@ -691,29 +1002,36 @@ function stepsOf(result, kcl, kvl, power) {
     eq.push(`KCL at ${n.name}:  ${lhs} = ${formatSI(rhs, 'A')}`);
   }
   for (const b of real) {
-    if ((b.type !== 'vsource' && b.type !== 'ammeter') || b.a === b.b) continue;
+    const d = defined.get(b.name);
+    if (!d) continue;
+    if (b.type === 'opamp') {
+      eq.push(b.mode === 'lin'
+        ? `${b.name}:  ${vlabel(b.inp)} − ${vlabel(b.inn)} = 0 V`
+        : `${b.name}:  ${vlabel(b.a)} = ${formatSI(b.mode === 'hi' ? b.vmax : b.vmin, 'V')}`);
+      continue;
+    }
     let lhs;
     if (b.a !== 0 && b.b !== 0) lhs = `${vlabel(b.a)} − ${vlabel(b.b)}`;
     else if (b.b === 0) lhs = vlabel(b.a);
     else lhs = `−${vlabel(b.b)}`;
-    eq.push(`${b.name}:  ${lhs} = ${formatSI(b.type === 'vsource' ? b.value : 0, 'V')}`);
+    eq.push(`${b.name}:  ${lhs} = ${formatSI(b.type === 'vsource' ? b.value : b.type === 'diode' ? b.vf : 0, 'V')}`);
   }
   steps.push({
     title: 'Write the equations',
-    text: ['At every node other than GND the currents leaving the node add up to zero (KCL). Current sources move to the right-hand side. Each voltage source or ammeter adds one voltage equation.'],
+    text: ['At every node other than GND the currents leaving the node add up to zero (KCL). Current sources move to the right-hand side. Each voltage-defined part adds one voltage equation. An op-amp output current enters the equation of its output node.'],
     mono: eq,
   });
 
-  /* 4. matrix */
+  /* 5. matrix */
   steps.push({
     title: 'Put the equations in matrix form  A · x = z',
     text: mna.size <= 8
-      ? ['The first rows are the KCL equations (right-hand side in amperes). The last rows are the voltage equations (volts).']
+      ? ['The first rows are the KCL equations (right-hand side in amperes). The last rows are the voltage equations (volts). All numbers here are in base units (S, A, V).']
       : [`The system is ${mna.size} × ${mna.size}, which is too large to print here.`],
     mono: mna.size <= 8 ? matrixLines(mna) : [],
   });
 
-  /* 5. solution */
+  /* 6. solution */
   const solution = [];
   mna.labels.forEach((label, i) => {
     if (label.startsWith('V(')) {
@@ -721,7 +1039,8 @@ function stepsOf(result, kcl, kvl, power) {
       solution.push(`${label} = ${formatSI(node.voltage, 'V')}`);
     } else {
       const b = branches.find((x) => `I(${x.name})` === label);
-      const note = b.type === 'vsource' ? (b.current < 0 ? '  (negative: the source delivers current from its + terminal)' : '  (positive: the source absorbs current)') : '';
+      const note = b.type === 'vsource' ? (b.current < 0 ? '  (negative: the source delivers current from its + terminal)' : '  (positive: the source absorbs current)')
+        : b.type === 'opamp' ? (b.current < 0 ? '  (negative: the op-amp delivers current from its output)' : '  (positive: the op-amp sinks current at its output)') : '';
       solution.push(`${label} = ${formatSI(b.current, 'A')}${note}`);
     }
   });
@@ -731,30 +1050,34 @@ function stepsOf(result, kcl, kvl, power) {
     mono: solution,
   });
 
-  /* 6. branch quantities */
+  /* 7. branch quantities */
   const back = [];
   for (const b of branches) {
-    if (b.type === 'resistor') {
+    if (b.type === 'resistor' || b.type === 'lamp') {
       back.push(`I(${b.name}) = (${vlabel(b.a)} − ${vlabel(b.b)}) / ${b.name} = (${vtext(b.a)} − ${vtext(b.b)}) / ${formatSI(b.value, 'Ω')} = ${formatSI(b.current, 'A')}`);
     } else if (b.type === 'voltmeter') {
       back.push(`${b.name} = ${vlabel(b.a)} − ${vlabel(b.b)} = ${b.voltage === null ? 'not connected' : formatSI(b.voltage, 'V')}`);
     } else if (b.type === 'isource') {
       back.push(`V(${b.name}) = ${vlabel(b.a)} − ${vlabel(b.b)} = ${formatSI(b.voltage, 'V')}   (I = ${formatSI(b.current, 'A')} is given)`);
+    } else if (b.type === 'opamp') {
+      back.push(`${b.name}: V(out) = ${formatSI(b.voltage, 'V')},  V(+) − V(−) = ${formatSI(b.vin, 'V')},  current into the output = ${formatSI(b.current, 'A')}`);
+    } else if ((b.type === 'switch' && !b.closed) || (b.type === 'diode' && b.state !== 'on')) {
+      back.push(`I(${b.name}) = 0   (${b.type === 'switch' ? 'open switch' : 'blocking diode'}),  V(${b.name}) = ${b.voltage === null ? 'undefined' : formatSI(b.voltage, 'V')}`);
     } else {
       back.push(`I(${b.name}) = ${formatSI(b.current, 'A')}   (from the solution)`);
     }
   }
   steps.push({ title: 'Find the branch currents and voltages', text: ['Currents follow from Ohm\'s law and the node voltages.'], mono: back });
 
-  /* 7. power */
+  /* 8. power */
   steps.push({
     title: 'Calculate the power',
-    text: ['P = V × I for each part, with V = V(a) − V(b) and I flowing from a to b. Positive power is absorbed, negative power is supplied.'],
+    text: ['P = V × I for each part, with V = V(a) − V(b) and I flowing from a to b. Positive power is absorbed, negative power is supplied. An op-amp\'s output power comes from its (unmodelled) supply rails.'],
     mono: branches.filter((b) => CIRCUIT_TYPES.includes(b.type)).map((b) =>
       `P(${b.name}) = (${formatSI(b.voltage, 'V')}) × (${formatSI(b.current, 'A')}) = ${formatSI(b.power, 'W')}`),
   });
 
-  /* 8. verification */
+  /* 9. verification */
   steps.push({
     title: 'Check the answer',
     text: [
@@ -773,7 +1096,7 @@ function analyzeCircuit(result) {
   const kvl = kvlOf(result);
   const power = powerOf(result);
   return {
-    junctions: junctionsOf(result), kcl, kvl, power,
+    kcl, kvl, power,
     vi: viSpecsOf(result),
     steps: stepsOf(result, kcl, kvl, power),
   };
@@ -782,160 +1105,183 @@ function analyzeCircuit(result) {
 
 /* ==========================================================
    3. TEST CIRCUITS
-   Each part is [type, x1, y1, x2, y2, value]  (ground: [type, x, y]).
+   Each part is [type, x1, y1, x2, y2, value, extras]  (ground: [type, x, y]).
    For a voltage source the first point is +, for a current source the arrow goes
-   from the first point to the second. Resistors, meters and sources are named in
-   the order they are listed (R1, R2, ... V1, ... ).
+   from the first point to the second, for a diode the first point is the anode.
+   An op-amp is [ 'opamp', x, y, , , , extras ]: (x, y) is the point midway between its two
+   inputs; the inverting input (-) is one grid step above it, the non-inverting input (+)
+   one step below, and the output three steps to the right. extras.flip swaps the inputs.
+   extras may also hold rating (lamp), closed (switch), vmax / vmin (op-amp).
+   Parts are named in the order they are listed (R1, R2, ... V1, ... ).
+
+   `expected` is the hand calculation. Numbers are written {value|unit} so they follow
+   the display-unit settings. tests/solver-tests.js checks every one of them against an
+   independent calculation.
    ========================================================== */
 const TEST_CIRCUITS = [
   {
-    title: 'Series resistors',
-    description: '12 V source with R1 = 1 kΩ, R2 = 2 kΩ and R3 = 3 kΩ in series.',
-    expected: 'I = 2 mA in every resistor; VR1 = 2 V, VR2 = 4 V, VR3 = 6 V; Req = 6 kΩ; N1 = 12 V, N2 = 10 V, N3 = 6 V.',
+    title: 'Reference circuit: two resistors in series',
+    description: '12 V source with R1 = 1 kΩ and R2 = 1 kΩ in series (the assignment\'s reference circuit).',
+    expected: 'Req = {2000|Ω}, I = 12 V / 2 kΩ = {0.006|A} through both resistors; VR1 = VR2 = {6|V}; N1 = {12|V}, N2 = {6|V}; the source supplies {0.072|W}.',
     parts: [
-      ['vsource', 2, 4, 2, 6, 12],
-      ['wire', 2, 4, 2, 2], ['wire', 2, 2, 4, 2],
-      ['resistor', 4, 2, 7, 2, 1000], ['resistor', 7, 2, 10, 2, 2000],
-      ['wire', 10, 2, 12, 2], ['resistor', 12, 2, 12, 5, 3000],
-      ['wire', 12, 5, 12, 6], ['wire', 12, 6, 2, 6],
-      ['ground', 2, 6],
+      ['vsource', 3, 3, 3, 5, 12],
+      ['wire', 3, 3, 3, 2], ['wire', 3, 2, 5, 2],
+      ['resistor', 5, 2, 8, 2, 1000],
+      ['wire', 8, 2, 11, 2], ['wire', 11, 2, 11, 3],
+      ['resistor', 11, 3, 11, 5, 1000],
+      ['wire', 11, 5, 11, 6], ['wire', 11, 6, 3, 6], ['wire', 3, 6, 3, 5],
+      ['ground', 3, 6],
     ],
   },
   {
     title: 'Parallel resistors',
-    description: '12 V source across R1 = 1 kΩ, R2 = 2 kΩ and R3 = 3 kΩ in parallel.',
-    expected: 'I1 = 12 mA, I2 = 6 mA, I3 = 4 mA; total 22 mA; Req = 545.5 Ω; every resistor has 12 V across it.',
+    description: '12 V source across R1 = 1 kΩ and R2 = 2 kΩ in parallel.',
+    expected: 'Both resistors have {12|V} across them: I(R1) = {0.012|A}, I(R2) = {0.006|A}; total {0.018|A}; Req = 1 kΩ ∥ 2 kΩ = {666.6667|Ω}; P(R1) = {0.144|W}, P(R2) = {0.072|W}.',
     parts: [
-      ['vsource', 2, 4, 2, 6, 12],
-      ['wire', 2, 4, 2, 2], ['wire', 2, 2, 4, 2], ['wire', 4, 2, 7, 2], ['wire', 7, 2, 10, 2],
-      ['resistor', 4, 2, 4, 6, 1000], ['resistor', 7, 2, 7, 6, 2000], ['resistor', 10, 2, 10, 6, 3000],
-      ['wire', 2, 6, 4, 6], ['wire', 4, 6, 7, 6], ['wire', 7, 6, 10, 6],
-      ['ground', 2, 6],
+      ['vsource', 3, 3, 3, 5, 12],
+      ['wire', 3, 3, 3, 2], ['wire', 3, 2, 7, 2], ['wire', 7, 2, 11, 2],
+      ['resistor', 7, 2, 7, 6, 1000], ['resistor', 11, 2, 11, 6, 2000],
+      ['wire', 3, 5, 3, 6], ['wire', 3, 6, 7, 6], ['wire', 7, 6, 11, 6],
+      ['ground', 3, 6],
     ],
   },
   {
     title: 'Series-parallel',
     description: '12 V source, R1 = 1 kΩ in series with R2 = 2 kΩ in parallel with R3 = 2 kΩ.',
-    expected: 'Req = 2 kΩ; total current 6 mA; VR1 = 6 V; the parallel pair has 6 V across it and carries 3 mA in each resistor.',
+    expected: 'The parallel pair is {1000|Ω}, so Req = {2000|Ω} and I = {0.006|A}; VR1 = {6|V}; the pair has {6|V} across it (N2) and carries {0.003|A} in each resistor.',
     parts: [
-      ['vsource', 2, 4, 2, 6, 12],
-      ['wire', 2, 4, 2, 2], ['wire', 2, 2, 4, 2],
-      ['resistor', 4, 2, 7, 2, 1000],
-      ['wire', 7, 2, 9, 2], ['wire', 9, 2, 11, 2],
-      ['resistor', 9, 2, 9, 6, 2000], ['resistor', 11, 2, 11, 6, 2000],
-      ['wire', 2, 6, 9, 6], ['wire', 9, 6, 11, 6],
-      ['ground', 2, 6],
-    ],
-  },
-  {
-    title: 'Wheatstone bridge (balanced)',
-    description: '10 V bridge: R1 = 1 kΩ, R2 = 2 kΩ (left arm), R3 = 2 kΩ, R4 = 4 kΩ (right arm), bridge R5 = 1 kΩ.',
-    expected: 'Both middle nodes are at 6.667 V, so the bridge current I(R5) = 0; total current 5 mA; Req = 2 kΩ.',
-    parts: [
-      ['vsource', 2, 4, 2, 6, 10],
-      ['wire', 2, 4, 2, 2], ['wire', 2, 2, 5, 2], ['wire', 5, 2, 11, 2],
-      ['wire', 2, 6, 2, 8], ['wire', 2, 8, 5, 8], ['wire', 5, 8, 11, 8],
-      ['resistor', 5, 2, 5, 5, 1000], ['resistor', 5, 5, 5, 8, 2000],
-      ['resistor', 11, 2, 11, 5, 2000], ['resistor', 11, 5, 11, 8, 4000],
-      ['resistor', 5, 5, 11, 5, 1000],
-      ['ground', 2, 8],
-    ],
-  },
-  {
-    title: 'Wheatstone bridge (unbalanced)',
-    description: '10 V bridge: R1 = 1 kΩ, R2 = 2 kΩ (left arm), R3 = 3 kΩ, R4 = 4 kΩ (right arm), bridge R5 = 2 kΩ.',
-    expected: 'Left middle node 6.522 V, right middle node 6.087 V; I(R5) = 0.2174 mA (left to right); total current 4.783 mA; Req = 2.091 kΩ.',
-    parts: [
-      ['vsource', 2, 4, 2, 6, 10],
-      ['wire', 2, 4, 2, 2], ['wire', 2, 2, 5, 2], ['wire', 5, 2, 11, 2],
-      ['wire', 2, 6, 2, 8], ['wire', 2, 8, 5, 8], ['wire', 5, 8, 11, 8],
-      ['resistor', 5, 2, 5, 5, 1000], ['resistor', 5, 5, 5, 8, 2000],
-      ['resistor', 11, 2, 11, 5, 3000], ['resistor', 11, 5, 11, 8, 4000],
-      ['resistor', 5, 5, 11, 5, 2000],
-      ['ground', 2, 8],
-    ],
-  },
-  {
-    title: 'Two voltage sources',
-    description: 'V1 = 12 V through R1 = 1 kΩ and V2 = 6 V through R2 = 2 kΩ feed one node, which goes to ground through R3 = 3 kΩ.',
-    expected: 'Middle node = 8.182 V; I(R1) = 3.818 mA, I(R2) = 1.091 mA flowing INTO V2, I(R3) = 2.727 mA.',
-    parts: [
-      ['vsource', 2, 4, 2, 6, 12], ['vsource', 12, 4, 12, 6, 6],
-      ['wire', 2, 4, 2, 2], ['resistor', 2, 2, 5, 2, 1000],
-      ['wire', 5, 2, 7, 2], ['wire', 7, 2, 9, 2], ['resistor', 12, 2, 9, 2, 2000],
-      ['wire', 12, 4, 12, 2],
-      ['resistor', 7, 2, 7, 6, 3000],
-      ['wire', 2, 6, 7, 6], ['wire', 7, 6, 12, 6],
-      ['ground', 7, 6],
+      ['vsource', 3, 3, 3, 5, 12],
+      ['wire', 3, 3, 3, 2], ['wire', 3, 2, 5, 2],
+      ['resistor', 5, 2, 8, 2, 1000],
+      ['wire', 8, 2, 10, 2], ['wire', 10, 2, 12, 2],
+      ['resistor', 10, 2, 10, 6, 2000], ['resistor', 12, 2, 12, 6, 2000],
+      ['wire', 3, 5, 3, 6], ['wire', 3, 6, 10, 6], ['wire', 10, 6, 12, 6],
+      ['ground', 3, 6],
     ],
   },
   {
     title: 'Current source with parallel resistors',
     description: '10 mA current source driving R1 = 1 kΩ in parallel with R2 = 4 kΩ.',
-    expected: 'Node voltage = 8 V; I(R1) = 8 mA, I(R2) = 2 mA; powers 64 mW and 16 mW; the source supplies 80 mW.',
+    expected: 'R1 ∥ R2 = {800|Ω}, so N1 = 10 mA × 800 Ω = {8|V}; I(R1) = {0.008|A}, I(R2) = {0.002|A}; P(R1) = {0.064|W}, P(R2) = {0.016|W}; the source supplies {0.08|W}.',
     parts: [
-      ['isource', 2, 6, 2, 4, 0.01],
-      ['wire', 2, 4, 2, 2], ['wire', 2, 2, 6, 2], ['wire', 6, 2, 10, 2],
-      ['resistor', 6, 2, 6, 6, 1000], ['resistor', 10, 2, 10, 6, 4000],
-      ['wire', 2, 6, 6, 6], ['wire', 6, 6, 10, 6],
-      ['ground', 2, 6],
+      ['isource', 3, 6, 3, 3, 0.01],
+      ['wire', 3, 3, 3, 2], ['wire', 3, 2, 7, 2], ['wire', 7, 2, 11, 2],
+      ['resistor', 7, 2, 7, 6, 1000], ['resistor', 11, 2, 11, 6, 4000],
+      ['wire', 3, 6, 7, 6], ['wire', 7, 6, 11, 6],
+      ['ground', 3, 6],
     ],
   },
   {
-    title: 'Voltage and current source together',
-    description: '12 V source and R1 = 1 kΩ feed a node; a 2 mA current source also pushes current into it; R2 = 2 kΩ goes to ground.',
-    expected: 'Node voltage = 9.333 V; I(R1) = 2.667 mA; I(R2) = 4.667 mA (2.667 mA + 2 mA).',
+    title: 'Two voltage sources',
+    description: 'V1 = 12 V through R1 = 1 kΩ and V2 = 3 V through R2 = 1 kΩ meet at one node, which goes to ground through R3 = 1 kΩ.',
+    expected: 'KCL at the middle node N3: (12 − V)/1k + (3 − V)/1k = V/1k, so N3 = {5|V}. I(R1) = {0.007|A}, I(R2) = {0.002|A} flowing INTO V2 (it is charged), I(R3) = {0.005|A}. V1 supplies {0.084|W}; V2 absorbs {0.006|W}.',
     parts: [
-      ['vsource', 2, 4, 2, 6, 12],
-      ['wire', 2, 4, 2, 2], ['resistor', 2, 2, 5, 2, 1000], ['wire', 5, 2, 8, 2],
-      ['resistor', 8, 2, 8, 6, 2000],
-      ['isource', 11, 6, 11, 4, 0.002], ['wire', 11, 4, 11, 2], ['wire', 11, 2, 8, 2],
-      ['wire', 2, 6, 8, 6], ['wire', 8, 6, 11, 6],
-      ['ground', 2, 6],
+      ['vsource', 3, 3, 3, 5, 12], ['vsource', 13, 3, 13, 5, 3],
+      ['wire', 3, 3, 3, 2], ['resistor', 3, 2, 6, 2, 1000],
+      ['wire', 6, 2, 8, 2], ['wire', 8, 2, 10, 2], ['resistor', 10, 2, 13, 2, 1000],
+      ['wire', 13, 2, 13, 3],
+      ['resistor', 8, 2, 8, 6, 1000],
+      ['wire', 3, 5, 3, 6], ['wire', 3, 6, 8, 6], ['wire', 8, 6, 13, 6], ['wire', 13, 5, 13, 6],
+      ['ground', 8, 6],
     ],
   },
   {
-    title: 'Two-stage ladder network',
-    description: '10 V source, series R1 = 1 kΩ and R2 = 1 kΩ, shunt R3 = 2 kΩ and R4 = 2 kΩ to ground.',
-    expected: 'Req = 2.2 kΩ; total current 4.545 mA; N1 = 5.455 V, N2 = 3.636 V; I(R2) = 1.818 mA, I(R3) = 2.727 mA.',
+    title: 'Switch (closed) and lamp',
+    description: '12 V source, closed switch S1, lamp L1 = 100 Ω (rated 1 W) and R1 = 20 Ω in series.',
+    expected: 'S1 is an ideal short, so I = 12 V / (100 Ω + 20 Ω) = {0.1|A}; V(L1) = {10|V}, V(R1) = {2|V}; P(L1) = {1|W} (100% of its rating, fully lit); P(R1) = {0.2|W}; N1 = N2 = {12|V}, N3 = {2|V}.',
     parts: [
-      ['vsource', 2, 4, 2, 6, 10],
-      ['wire', 2, 4, 2, 2], ['resistor', 2, 2, 5, 2, 1000], ['wire', 5, 2, 7, 2],
-      ['resistor', 7, 2, 10, 2, 1000],
-      ['resistor', 7, 2, 7, 6, 2000], ['resistor', 10, 2, 10, 6, 2000],
-      ['wire', 2, 6, 7, 6], ['wire', 7, 6, 10, 6],
-      ['ground', 2, 6],
+      ['vsource', 3, 3, 3, 5, 12],
+      ['wire', 3, 3, 3, 2],
+      ['switch', 3, 2, 6, 2, null, { closed: true }],
+      ['lamp', 6, 2, 10, 2, 100, { rating: 1 }],
+      ['wire', 10, 2, 12, 2],
+      ['resistor', 12, 2, 12, 6, 20],
+      ['wire', 3, 5, 3, 6], ['wire', 3, 6, 12, 6],
+      ['ground', 3, 6],
     ],
   },
   {
-    title: 'Ammeter and voltmeter',
-    description: '9 V source, R1 = 1 kΩ and R2 = 2 kΩ in series. Ammeter A1 is in series; voltmeter VM1 is across R2.',
-    expected: 'A1 reads 3 mA; VM1 reads 6 V; VR1 = 3 V; Req = 3 kΩ.',
+    title: 'Open switch and two lamps',
+    description: '12 V source across lamp L1 = 120 Ω (rated 2 W) and, in parallel, an open switch S1 in series with lamp L2 = 120 Ω. Double-click S1 to close it.',
+    expected: 'The L2 branch is broken: I(L2) = 0, so L2 is dark and N2 = {0|V}; the open switch has the full {12|V} across it. I(L1) = 12 V / 120 Ω = {0.1|A}, P(L1) = {1.2|W} (60% of its rating); the source supplies {1.2|W}. (Closing S1 gives {0.2|A} in total.)',
     parts: [
-      ['vsource', 2, 4, 2, 6, 9],
-      ['wire', 2, 4, 2, 2], ['resistor', 2, 2, 5, 2, 1000], ['ammeter', 5, 2, 7, 2], ['wire', 7, 2, 9, 2],
-      ['resistor', 9, 2, 9, 6, 2000], ['wire', 9, 2, 11, 2], ['voltmeter', 11, 2, 11, 6],
-      ['wire', 9, 6, 11, 6], ['wire', 2, 6, 9, 6],
-      ['ground', 2, 6],
+      ['vsource', 3, 3, 3, 5, 12],
+      ['wire', 3, 3, 3, 2], ['wire', 3, 2, 7, 2], ['wire', 7, 2, 11, 2],
+      ['lamp', 7, 2, 7, 6, 120, { rating: 2 }],
+      ['switch', 11, 2, 11, 4, null, { closed: false }],
+      ['lamp', 11, 4, 11, 6, 120, { rating: 2 }],
+      ['wire', 3, 5, 3, 6], ['wire', 3, 6, 7, 6], ['wire', 7, 6, 11, 6],
+      ['ground', 3, 6],
+    ],
+  },
+  {
+    title: 'Diodes: one forward, one reversed',
+    description: '12 V source feeding two branches: R1 = 1 kΩ with D1 forward-biased, and R2 = 1 kΩ with D2 reverse-biased (both diodes Vf = 0.7 V).',
+    expected: 'D1 conducts: N2 = {0.7|V}, I(R1) = (12 − 0.7) V / 1 kΩ = {0.0113|A}, VR1 = {11.3|V}. D2 blocks: I(R2) = 0, N3 = {12|V}, V(D2) = {-12|V}. The source supplies {0.1356|W}: R1 {0.12769|W} + D1 {0.00791|W}.',
+    parts: [
+      ['vsource', 3, 3, 3, 5, 12],
+      ['wire', 3, 3, 3, 2], ['wire', 3, 2, 7, 2], ['wire', 7, 2, 11, 2],
+      ['resistor', 7, 2, 7, 4, 1000], ['diode', 7, 4, 7, 6, 0.7],
+      ['resistor', 11, 2, 11, 4, 1000], ['diode', 11, 6, 11, 4, 0.7],
+      ['wire', 3, 5, 3, 6], ['wire', 3, 6, 7, 6], ['wire', 7, 6, 11, 6],
+      ['ground', 3, 6],
+    ],
+  },
+  {
+    title: 'Op-amp: inverting amplifier',
+    description: '1 V source, input resistor R1 = 1 kΩ, feedback resistor R2 = 10 kΩ, ideal op-amp U1 with output limits ±12 V.',
+    expected: 'Gain = −R2/R1 = −10, so N3 (output) = {-10|V}; the inverting input N2 is a virtual ground = {0|V}; I(R1) = I(R2) = {0.001|A}; the op-amp supplies {0.01|W}, the source {0.001|W}.',
+    parts: [
+      ['vsource', 3, 3, 3, 5, 1],
+      ['resistor', 3, 3, 6, 3, 1000],
+      ['wire', 6, 3, 7, 3], ['wire', 7, 3, 9, 3],
+      ['wire', 7, 3, 7, 1], ['resistor', 7, 1, 12, 1, 10000], ['wire', 12, 1, 12, 4],
+      ['opamp', 9, 4, null, null, null, { vmax: 12, vmin: -12 }],
+      ['wire', 9, 5, 9, 7], ['wire', 3, 5, 3, 7], ['wire', 3, 7, 9, 7],
+      ['ground', 9, 7],
+    ],
+  },
+  {
+    title: 'Op-amp: output limit (saturation)',
+    description: 'Non-inverting amplifier: 2 V input, feedback R1 = 10 kΩ, R2 = 1 kΩ to ground, op-amp U1 limited to ±12 V.',
+    expected: 'The ideal gain 1 + 10k/1k = 11 would give 22 V, but the output is limited: N2 = {12|V} (saturated high). The feedback divider then gives N3 = 12 V × 1k/11k = {1.090909|V}; I(R1) = I(R2) = {0.001090909|A}; the op-amp supplies {0.0130909|W}.',
+    parts: [
+      ['vsource', 3, 3, 3, 5, 2],
+      ['wire', 3, 3, 9, 3],
+      ['resistor', 12, 7, 7, 7, 10000], ['wire', 12, 4, 12, 7],
+      ['wire', 7, 7, 7, 5], ['wire', 7, 5, 9, 5],
+      ['resistor', 7, 7, 7, 10, 1000],
+      ['opamp', 9, 4, null, null, null, { flip: true, vmax: 12, vmin: -12 }],
+      ['wire', 3, 5, 3, 10], ['wire', 3, 10, 7, 10],
+      ['ground', 7, 10],
     ],
   },
 ];
 
-/* The circuit shown when the app opens: 12 V source and two 1 kΩ resistors in series */
-const START_CIRCUIT = [
-  ['vsource', 3, 3, 3, 5, 12],
-  ['wire', 3, 3, 3, 2], ['wire', 3, 2, 5, 2],
-  ['resistor', 5, 2, 8, 2, 1000],
-  ['wire', 8, 2, 11, 2], ['wire', 11, 2, 11, 3],
-  ['resistor', 11, 3, 11, 5, 1000],
-  ['wire', 11, 5, 11, 6], ['wire', 11, 6, 3, 6], ['wire', 3, 6, 3, 5],
-  ['ground', 3, 6],
-];
-
+/* Converts a test-circuit row into a part spec (the shape addPart expects) */
 function specFromArray(item) {
-  const [type, x1, y1, x2, y2, value] = item;
+  const [type, x1, y1, x2, y2, value, extras = {}] = item;
   if (type === 'ground') return { type, a: { x: x1, y: y1 }, b: null };
-  return { type, a: { x: x1, y: y1 }, b: { x: x2, y: y2 }, value };
+  if (type === 'opamp') {
+    const pins = opampPins({ x: x1, y: y1 }, 0);
+    const spec = { type, ...pins, ...extras };
+    if (extras.flip) [spec.a, spec.b] = [spec.b, spec.a];
+    delete spec.flip;
+    return spec;
+  }
+  const spec = { type, a: { x: x1, y: y1 }, b: { x: x2, y: y2 }, ...extras };
+  if (value !== null && value !== undefined) spec.value = value;
+  return spec;
+}
+
+/* The three pins of an op-amp whose input midpoint is m. `turns` rotates it clockwise by 90° steps.
+   a = non-inverting (+), b = inverting (-), c = output. */
+function opampPins(m, turns) {
+  let pins = { a: { x: 0, y: 1 }, b: { x: 0, y: -1 }, c: { x: 3, y: 0 } };           // relative to m, facing right
+  for (let i = 0; i < ((turns % 4) + 4) % 4; i++) {
+    pins = Object.fromEntries(Object.entries(pins).map(([k, p]) => [k, { x: -p.y, y: p.x }]));
+  }
+  return Object.fromEntries(Object.entries(pins).map(([k, p]) => [k, { x: m.x + p.x, y: m.y + p.y }]));
 }
 
 
@@ -943,7 +1289,7 @@ function specFromArray(item) {
    4. STATE, HISTORY, SAVE / LOAD
    ========================================================== */
 const state = {
-  parts: [],                       // { id, type, name, value, a:{x,y}, b:{x,y}|null }
+  parts: [],                       // { id, type, name, a:{x,y}, b:{x,y}|null, c?:{x,y}, value, ... }
   nextId: 1,
   counters: {},                    // for default names V1, R2, ...
   tool: 'select',
@@ -957,7 +1303,7 @@ const state = {
   testInfo: null,                  // shown in the Results tab while a test circuit is untouched
   view: { tx: 0, ty: 0, k: 1 },    // camera: screen = world * k + (tx, ty)
   running: false,                  // true while the simulation (and its animation) is running
-  options: { autoSolve: false, nodeLabels: true, grid: true, junctions: false },
+  options: { autoSolve: false, nodeLabels: true, grid: true },
   undo: [],
   redo: [],
 };
@@ -979,10 +1325,16 @@ function nextName(type) {
   return name;
 }
 
-function addPart({ type, a, b, value, name }) {
-  const part = { id: state.nextId++, type, a: { x: a.x, y: a.y }, b: b ? { x: b.x, y: b.y } : null };
-  if (type in VALUE_UNIT) part.value = value;
-  if (type in NAME_PREFIX) part.name = name || nextName(type);
+const copyPoint = (p) => ({ x: p.x, y: p.y });
+
+/* spec: { type, a, b, c, name, value, rating, closed, vmax, vmin }; missing properties get defaults */
+function addPart(spec) {
+  const { type } = spec;
+  const part = { id: state.nextId++, type, a: copyPoint(spec.a), b: spec.b ? copyPoint(spec.b) : null };
+  if (spec.c) part.c = copyPoint(spec.c);
+  const defaults = defaultProps(type);
+  for (const key of Object.keys(defaults)) part[key] = spec[key] !== undefined ? spec[key] : defaults[key];
+  if (type in NAME_PREFIX) part.name = spec.name || nextName(type);
   state.parts.push(part);
   return part;
 }
@@ -1023,14 +1375,30 @@ function redo() {
 
 /* --- save / load --- */
 function serializeCircuit() {
-  const parts = state.parts.map(({ type, name, value, a, b }) => {
-    const out = { type, a };
-    if (b) out.b = b;
-    if (name !== undefined) out.name = name;
-    if (value !== undefined) out.value = value;
+  const parts = state.parts.map((part) => {
+    const out = { type: part.type, a: part.a };
+    if (part.b) out.b = part.b;
+    if (part.c) out.c = part.c;
+    if (part.name !== undefined) out.name = part.name;
+    for (const key of PART_FIELDS) if (part[key] !== undefined) out[key] = part[key];
     return out;
   });
-  return JSON.stringify({ format: FILE_FORMAT, version: 2, parts }, null, 2);
+  return JSON.stringify({ format: FILE_FORMAT, version: 3, parts }, null, 2);
+}
+
+/* An op-amp's pins must be a valid footprint: inputs two steps apart, output three steps out from
+   their midpoint at a right angle. */
+function validOpampPins(a, b, c) {
+  const dx = a.x - b.x;
+  const dy = a.y - b.y;
+  const horizontal = dy === 0 && Math.abs(dx) === 2;
+  const vertical = dx === 0 && Math.abs(dy) === 2;
+  if (!horizontal && !vertical) return false;
+  const mx = (a.x + b.x) / 2;
+  const my = (a.y + b.y) / 2;
+  return vertical
+    ? c.y === my && Math.abs(c.x - mx) === 3
+    : c.x === mx && Math.abs(c.y - my) === 3;
 }
 
 /* Reads and strictly validates a circuit file. Returns a list of part specs or throws Error. */
@@ -1050,38 +1418,45 @@ function parseCircuitFile(text) {
   };
 
   const names = new Set();
-  const pairs = new Set();
+  const spans = new Set();
   return data.parts.map((p, i) => {
     const where = `Part ${i + 1}`;
     if (!p || !ALL_TYPES.includes(p.type)) throw new Error(`${where} has an unknown type.`);
-    const a = readPoint(p.a, where);
-    let b = null;
+    const spec = { type: p.type, a: readPoint(p.a, where), b: null };
+    if (p.type === 'opamp') {
+      spec.b = readPoint(p.b, where);
+      spec.c = readPoint(p.c, where);
+      if (!validOpampPins(spec.a, spec.b, spec.c)) throw new Error(`${where} is an op-amp with an invalid pin layout.`);
+    } else if (p.type !== 'ground') {
+      spec.b = readPoint(p.b, where);
+      if (samePoint(spec.a, spec.b)) throw new Error(`${where} has both ends on the same point.`);
+      if (!isAligned(spec.a, spec.b)) throw new Error(`${where} is not horizontal or vertical.`);
+    }
     if (p.type !== 'ground') {
-      b = readPoint(p.b, where);
-      if (samePoint(a, b)) throw new Error(`${where} has both ends on the same point.`);
-      if (!isAligned(a, b)) throw new Error(`${where} is not horizontal or vertical.`);
-      const pair = [pointKey(a), pointKey(b)].sort().join('|');
-      if (pairs.has(pair)) throw new Error(`${where} duplicates another part between the same two points.`);
-      pairs.add(pair);
+      const span = pinsOf(spec).map(pointKey).sort().join('|');
+      if (spans.has(span)) throw new Error(`${where} duplicates another part between the same points.`);
+      spans.add(span);
     }
-    let value;
-    if (p.type in VALUE_UNIT) {
-      value = p.value;
-      if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error(`${where} has an invalid value.`);
-      if (p.type === 'resistor' && !(value > 0)) throw new Error(`${where} is a resistor with a resistance that is not above 0.`);
+
+    const defaults = defaultProps(p.type);
+    for (const key of Object.keys(defaults)) {
+      spec[key] = p[key] === undefined ? defaults[key] : p[key];
     }
-    let name;
+    const problem = propError(p.type, spec);
+    if (problem) throw new Error(`${where}: ${problem.charAt(0).toLowerCase()}${problem.slice(1)}`);
+
     if (p.type in NAME_PREFIX) {
-      name = typeof p.name === 'string' ? p.name.trim() : '';
+      const name = typeof p.name === 'string' ? p.name.trim() : '';
       if (!NAME_PATTERN.test(name)) throw new Error(`${where} has an invalid name.`);
       if (names.has(name.toLowerCase())) throw new Error(`The name "${name}" is used twice.`);
       names.add(name.toLowerCase());
+      spec.name = name;
     }
-    return { type: p.type, a, b, value, name };
+    return spec;
   });
 }
 
-/* Replace the whole circuit (used by Reset, test circuits and Open) */
+/* Replace the whole circuit (used by Clear, test circuits and Open) */
 function replaceCircuit(specs) {
   state.parts = [];
   state.nextId = 1;
@@ -1098,6 +1473,10 @@ function replaceCircuit(specs) {
    Layers inside the camera group: parts, animation, node labels, overlay.
    Only the layer that changed is redrawn, so the animation keeps running while
    the mouse moves.
+
+   Every symbol is described ONCE as a list of simple shapes in the part's local frame
+   (symbolShapes) plus text labels in world coordinates (symbolTexts). The screen draws
+   them as SVG and the exports draw the same shapes on a canvas, so they cannot drift apart.
    ========================================================== */
 const SVG_NS = 'http://www.w3.org/2000/svg';
 let els = {};
@@ -1148,31 +1527,57 @@ function zoomAt(sx, sy, factor) {
   applyView();
 }
 
-function fitView() {
-  const { w, h } = boardSize();
-  if (state.parts.length === 0) {
-    state.view = { tx: w / 2, ty: h / 2, k: 1 };
-    applyView();
-    return;
-  }
+/* pixel rectangle around all pins (a ground symbol hangs below its pin); null when empty */
+function partsBounds(parts) {
   let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
-  for (const part of state.parts) {
-    for (const p of [part.a, part.b]) {
-      if (!p) continue;
+  for (const part of parts) {
+    for (const p of pinsOf(part)) {
       const px = toPixel(p);
       minX = Math.min(minX, px.x); maxX = Math.max(maxX, px.x);
       minY = Math.min(minY, px.y); maxY = Math.max(maxY, px.y + (part.type === 'ground' ? 30 : 0));
     }
   }
+  return Number.isFinite(minX) ? { minX, minY, maxX, maxY } : null;
+}
+
+function fitView() {
+  const { w, h } = boardSize();
+  const box = partsBounds(state.parts);
+  if (!box) {
+    state.view = { tx: w / 2, ty: h / 2, k: 1 };
+    applyView();
+    return;
+  }
   const pad = 90;
-  const k = clamp(Math.min(w / (maxX - minX + 2 * pad), h / (maxY - minY + 2 * pad)), 0.4, 1.3);
-  state.view = { k, tx: w / 2 - ((minX + maxX) / 2) * k, ty: h / 2 - ((minY + maxY) / 2) * k };
+  const labelRoom = 150;                                  // part labels stick out to the right of vertical parts
+  const bw = box.maxX - box.minX + 2 * pad + labelRoom;
+  const k = clamp(Math.min(w / bw, h / (box.maxY - box.minY + 2 * pad)), 0.4, 1.3);
+  state.view = { k, tx: w / 2 - ((box.minX + box.maxX + labelRoom) / 2) * k, ty: h / 2 - ((box.minY + box.maxY) / 2) * k };
   applyView();
 }
 
-/* --- geometry and labels --- */
+/* --- geometry --- */
+/* Local frame of a part: x runs along the part, y is the clockwise normal. For two-terminal
+   parts the origin is the middle and x runs a -> b. For an op-amp the origin is the midpoint
+   of the two inputs and x runs towards the output. `inv` is the side (+1 / -1 on local y)
+   where the inverting input sits. */
 function geometry(part) {
   const A = toPixel(part.a);
+  if (part.type === 'opamp') {
+    const B = toPixel(part.b);
+    const C = toPixel(part.c);
+    const cx = (A.x + B.x) / 2;
+    const cy = (A.y + B.y) / 2;
+    const len = Math.hypot(C.x - cx, C.y - cy);
+    const ux = (C.x - cx) / len;
+    const uy = (C.y - cy) / len;
+    return {
+      A, B, C, len, ux, uy, cx, cy,
+      angle: (Math.atan2(uy, ux) * 180) / Math.PI,
+      horizontal: Math.abs(uy) < 0.001,
+      inv: (B.x - cx) * -uy + (B.y - cy) * ux > 0 ? 1 : -1,
+    };
+  }
   const B = toPixel(part.b);
   const len = Math.hypot(B.x - A.x, B.y - A.y);
   const ux = (B.x - A.x) / len;
@@ -1185,77 +1590,154 @@ function geometry(part) {
   };
 }
 
+/* local frame -> world pixels */
+const localToWorld = (geo, lx, ly) => ({ x: geo.cx + lx * geo.ux - ly * geo.uy, y: geo.cy + lx * geo.uy + ly * geo.ux });
+
+/* op-amp body, in its local frame (inputs at x = 0, y = +/-50; output pin at x = 150) */
+const OPAMP = { lead: 30, half: 64, tip: 122, pin: 150 };
+
 /* half-length of the symbol body along the part (the rest is lead wire) */
 function bodyHalf(type, len) {
   if (type === 'resistor') return Math.min(60, len - 16) / 2;
   if (type === 'vsource') return 5;
+  if (type === 'switch') return Math.min(22, len / 2 - 4);
+  if (type === 'diode') return 10;
   return 15;
 }
 
 function partLabel(part, branchByPart = state.branchByPart) {
   const br = branchByPart.get(part.id);
-  if (part.type === 'voltmeter') return br ? `${part.name} = ${formatSI(br.voltage, 'V')}` : part.name;
-  if (part.type === 'ammeter') return br ? `${part.name} = ${formatSI(br.current, 'A')}` : part.name;
-  return `${part.name} = ${formatSI(part.value, VALUE_UNIT[part.type])}`;
+  switch (part.type) {
+    case 'voltmeter': return br ? `${part.name} = ${formatSI(br.voltage, 'V')}` : part.name;
+    case 'ammeter': return br ? `${part.name} = ${formatSI(br.current, 'A')}` : part.name;
+    case 'switch': return `${part.name} (${part.closed ? 'closed' : 'open'})`;
+    case 'lamp': return `${part.name} = ${formatSI(part.value, 'Ω')}${br ? ` · ${Math.round(br.brightness * 100)}%` : ''}`;
+    case 'diode': return `${part.name} · Vf ${formatSI(part.value, 'V')}${br ? ` · ${br.state === 'on' ? 'on' : 'off'}` : ''}`;
+    case 'opamp': return `${part.name} · ${formatSI(part.vmin, 'V')} to ${formatSI(part.vmax, 'V')}${br ? ` · ${{ lin: 'linear', hi: 'saturated +', lo: 'saturated −' }[br.mode]}` : ''}`;
+    default: return `${part.name} = ${formatSI(part.value, PROPS[part.type][0].q)}`;
+  }
 }
 
-function drawGroundSymbol(g, P) {
-  svgEl('line', { x1: P.x, y1: P.y, x2: P.x, y2: P.y + 12 }, g);
-  svgEl('line', { x1: P.x - 14, y1: P.y + 12, x2: P.x + 14, y2: P.y + 12 }, g);
-  svgEl('line', { x1: P.x - 9, y1: P.y + 18, x2: P.x + 9, y2: P.y + 18 }, g);
-  svgEl('line', { x1: P.x - 4, y1: P.y + 24, x2: P.x + 4, y2: P.y + 24 }, g);
+/* The ground symbol, in world coordinates */
+function groundShapes(P) {
+  return [
+    { t: 'line', x1: P.x, y1: P.y, x2: P.x, y2: P.y + 12 },
+    { t: 'line', x1: P.x - 14, y1: P.y + 12, x2: P.x + 14, y2: P.y + 12 },
+    { t: 'line', x1: P.x - 9, y1: P.y + 18, x2: P.x + 9, y2: P.y + 18 },
+    { t: 'line', x1: P.x - 4, y1: P.y + 24, x2: P.x + 4, y2: P.y + 24 },
+  ];
 }
 
-/* Symbols are drawn horizontally inside a rotated group, so one code path covers all directions */
-function drawTwoTerminal(g, part, ghost) {
-  const geo = geometry(part);
-  const { len, cx, cy, ux, uy, horizontal } = geo;
-  const half = len / 2;
-  const h = bodyHalf(part.type, len);
-  const body = svgEl('g', { transform: `translate(${cx} ${cy}) rotate(${geo.angle})` }, g);
+/* Shapes of a two-terminal part or op-amp in its local frame.
+   t:'line' {x1,y1,x2,y2,cls}   t:'poly' {pts, close}   t:'circle' {cx,cy,r,fill,opacity}
+   cls 'thick' = heavy stroke; fill 'face' = filled with the canvas colour, 'glow' = lamp light,
+   'solid' = filled with the part colour. `br` is the solved branch (or null), used by the lamp's glow. */
+function symbolShapes(part, geo, br) {
+  const S = [];
+  const line = (x1, y1, x2, y2, cls) => S.push({ t: 'line', x1, y1, x2, y2, cls });
 
-  svgEl('line', { x1: -half, y1: 0, x2: -h, y2: 0 }, body);
-  svgEl('line', { x1: h, y1: 0, x2: half, y2: 0 }, body);
-
-  if (part.type === 'resistor') {
-    const pts = [[-h, 0]];
-    const steps = 6;
-    for (let i = 0; i < steps; i++) pts.push([-h + ((2 * h) * (i + 0.5)) / steps, i % 2 === 0 ? -9 : 9]);
-    pts.push([h, 0]);
-    svgEl('polyline', { points: pts.map((p) => p.join(',')).join(' ') }, body);
-  } else if (part.type === 'vsource') {
-    svgEl('line', { x1: -5, y1: -15, x2: -5, y2: 15 }, body);                         // long plate = +
-    svgEl('line', { x1: 5, y1: -8, x2: 5, y2: 8, class: 'plate-short' }, body);       // short plate = -
-  } else {
-    svgEl('circle', { cx: 0, cy: 0, r: 15, class: 'sym' }, body);
-    if (part.type === 'isource') {
-      svgEl('line', { x1: -9, y1: 0, x2: 9, y2: 0 }, body);
-      svgEl('polyline', { points: '3,-5 9,0 3,5' }, body);                            // arrow a -> b
-    } else {
-      const letter = svgEl('text', { x: cx, y: cy, class: 'meter-letter', 'text-anchor': 'middle' }, g);
-      letter.textContent = part.type === 'voltmeter' ? 'V' : 'A';
-    }
+  if (part.type === 'opamp') {
+    line(0, -50, OPAMP.lead, -50);                                       // input leads
+    line(0, 50, OPAMP.lead, 50);
+    S.push({ t: 'poly', pts: [[OPAMP.lead, -OPAMP.half], [OPAMP.lead, OPAMP.half], [OPAMP.tip, 0]], close: true });
+    line(OPAMP.tip, 0, OPAMP.pin, 0);                                    // output lead
+    return S;
   }
 
-  // polarity signs (drawn unrotated, beside the symbol)
-  if (part.type === 'vsource' || part.type === 'voltmeter' || part.type === 'ammeter') {
+  const half = geo.len / 2;
+  const h = bodyHalf(part.type, geo.len);
+  line(-half, 0, -h, 0);
+  line(h, 0, half, 0);
+
+  switch (part.type) {
+    case 'resistor': {
+      const pts = [[-h, 0]];
+      const steps = 6;
+      for (let i = 0; i < steps; i++) pts.push([-h + ((2 * h) * (i + 0.5)) / steps, i % 2 === 0 ? -9 : 9]);
+      pts.push([h, 0]);
+      S.push({ t: 'poly', pts });
+      break;
+    }
+    case 'vsource':
+      line(-5, -15, -5, 15);                                              // long plate = +
+      line(5, -8, 5, 8, 'thick');                                         // short plate = -
+      break;
+    case 'isource':
+      S.push({ t: 'circle', cx: 0, cy: 0, r: 15, fill: 'face' });
+      line(-9, 0, 9, 0);
+      S.push({ t: 'poly', pts: [[3, -5], [9, 0], [3, 5]] });              // arrow a -> b
+      break;
+    case 'voltmeter':
+    case 'ammeter':
+      S.push({ t: 'circle', cx: 0, cy: 0, r: 15, fill: 'face' });
+      break;
+    case 'lamp':
+      S.push({ t: 'circle', cx: 0, cy: 0, r: 15, fill: 'face' });
+      if (br && br.brightness > 0) S.push({ t: 'circle', cx: 0, cy: 0, r: 13.5, fill: 'glow', opacity: clamp(br.brightness, 0.08, 1) });
+      line(-10.6, -10.6, 10.6, 10.6);
+      line(-10.6, 10.6, 10.6, -10.6);
+      break;
+    case 'switch':
+      S.push({ t: 'circle', cx: -h, cy: 0, r: 4.5, fill: 'solid' });
+      S.push({ t: 'circle', cx: h, cy: 0, r: 4.5, fill: 'solid' });
+      if (part.closed) line(-h, 0, h, 0, 'thick');                        // blade touching the far contact
+      else line(-h, 0, h - 3, -17, 'thick');                              // blade lifted
+      break;
+    case 'diode':
+      S.push({ t: 'poly', pts: [[-h, -11], [-h, 11], [h, 0]], close: true });
+      line(h, -11, h, 11);                                                // bar on the cathode side
+      break;
+    default: break;
+  }
+  return S;
+}
+
+/* Text labels of a part, in world coordinates. cls: 'sign', 'letter' or 'label' */
+function symbolTexts(part, geo, withLabel, branchByPart) {
+  const T = [];
+  const { cx, cy, ux, uy, horizontal } = geo;
+  if (part.type === 'opamp') {
+    const minus = localToWorld(geo, OPAMP.lead + 13, geo.inv * 40);
+    const plus = localToWorld(geo, OPAMP.lead + 13, -geo.inv * 40);
+    T.push({ x: minus.x, y: minus.y, text: '\u2212', cls: 'sign' }, { x: plus.x, y: plus.y, text: '+', cls: 'sign' });
+    if (withLabel && part.name) {
+      const at = localToWorld(geo, 76, -(OPAMP.half + 16));
+      T.push({ x: at.x, y: at.y, text: partLabel(part, branchByPart), cls: 'label', anchor: 'middle' });
+    }
+    return T;
+  }
+  if (part.type === 'voltmeter' || part.type === 'ammeter') {
+    T.push({ x: cx, y: cy, text: part.type === 'voltmeter' ? 'V' : 'A', cls: 'letter', anchor: 'middle' });
+  }
+  if (part.type === 'vsource' || part.type === 'voltmeter' || part.type === 'ammeter') {     // polarity signs, drawn unrotated beside the symbol
     const along = part.type === 'vsource' ? 14 : 24;
     const side = part.type === 'vsource' ? 24 : 20;
     const off = horizontal ? { x: 0, y: side } : { x: -side, y: 0 };
-    const plus = svgEl('text', { x: cx - ux * along + off.x, y: cy - uy * along + off.y, class: 'sign', 'text-anchor': 'middle' }, g);
-    plus.textContent = '+';
-    if (part.type === 'vsource') {
-      const minus = svgEl('text', { x: cx + ux * along + off.x, y: cy + uy * along + off.y, class: 'sign', 'text-anchor': 'middle' }, g);
-      minus.textContent = '\u2212';
-    }
+    T.push({ x: cx - ux * along + off.x, y: cy - uy * along + off.y, text: '+', cls: 'sign', anchor: 'middle' });
+    if (part.type === 'vsource') T.push({ x: cx + ux * along + off.x, y: cy + uy * along + off.y, text: '\u2212', cls: 'sign', anchor: 'middle' });
   }
+  if (withLabel && part.name) {
+    T.push(horizontal
+      ? { x: cx, y: cy - 28, text: partLabel(part, branchByPart), cls: 'label', anchor: 'middle' }
+      : { x: cx + 26, y: cy, text: partLabel(part, branchByPart), cls: 'label', anchor: 'start' });
+  }
+  return T;
+}
 
-  if (!ghost && part.name) {
-    const label = svgEl('text', horizontal
-      ? { x: cx, y: cy - 28, class: 'label', 'text-anchor': 'middle' }
-      : { x: cx + 26, y: cy, class: 'label', 'text-anchor': 'start' }, g);
-    label.textContent = partLabel(part);
+/* --- SVG renderer for shapes --- */
+function addSvgShape(parent, s) {
+  if (s.t === 'line') {
+    svgEl('line', { x1: s.x1, y1: s.y1, x2: s.x2, y2: s.y2, ...(s.cls ? { class: s.cls } : {}) }, parent);
+  } else if (s.t === 'poly') {
+    svgEl(s.close ? 'polygon' : 'polyline', { points: s.pts.map((p) => p.join(',')).join(' ') }, parent);
+  } else {
+    svgEl('circle', { cx: s.cx, cy: s.cy, r: s.r, class: s.fill, ...(s.opacity !== undefined ? { opacity: s.opacity } : {}) }, parent);
   }
+}
+
+function addSvgText(parent, t) {
+  const el = svgEl('text', { x: t.x, y: t.y, class: t.cls, 'text-anchor': t.anchor || 'middle' }, parent);
+  el.textContent = t.text;
 }
 
 function drawPart(parent, part, ghost = false) {
@@ -1269,9 +1751,13 @@ function drawPart(parent, part, ghost = false) {
     const B = toPixel(part.b);
     svgEl('line', { x1: A.x, y1: A.y, x2: B.x, y2: B.y }, g);
   } else if (part.type === 'ground') {
-    drawGroundSymbol(g, toPixel(part.a));
+    groundShapes(toPixel(part.a)).forEach((s) => addSvgShape(g, s));
   } else {
-    drawTwoTerminal(g, part, ghost);
+    const geo = geometry(part);
+    const br = ghost ? null : state.branchByPart.get(part.id);
+    const body = svgEl('g', { transform: `translate(${geo.cx} ${geo.cy}) rotate(${geo.angle})` }, g);
+    symbolShapes(part, geo, br).forEach((s) => addSvgShape(body, s));
+    symbolTexts(part, geo, !ghost, state.branchByPart).forEach((t) => addSvgText(g, t));
   }
 }
 
@@ -1279,6 +1765,11 @@ function drawHalo(parent, part) {
   const A = toPixel(part.a);
   if (part.type === 'ground') {
     svgEl('circle', { cx: A.x, cy: A.y + 12, r: 24, class: 'halo' }, parent);
+  } else if (part.type === 'opamp') {
+    const geo = geometry(part);
+    const pts = [[0, -50], [OPAMP.lead, -OPAMP.half], [OPAMP.tip, 0], [OPAMP.pin, 0], [OPAMP.tip, 0], [OPAMP.lead, OPAMP.half], [0, 50]]
+      .map(([x, y]) => localToWorld(geo, x, y));
+    svgEl('polyline', { points: pts.map((p) => `${p.x},${p.y}`).join(' '), class: 'halo' }, parent);
   } else {
     const B = toPixel(part.b);
     svgEl('line', { x1: A.x, y1: A.y, x2: B.x, y2: B.y, class: 'halo' }, parent);
@@ -1288,6 +1779,7 @@ function drawHalo(parent, part) {
 function renderParts() {
   const layer = layers.parts;
   layer.replaceChildren();
+  els.empty.hidden = state.parts.length > 0;
   const selected = getPart(state.selectedId);
   if (selected) drawHalo(layer, selected);
   for (const part of state.parts) drawPart(layer, part);
@@ -1296,7 +1788,7 @@ function renderParts() {
   const done = new Set();
   for (const part of state.parts) {
     if (part.type === 'ground') continue;
-    for (const p of [part.a, part.b]) {
+    for (const p of pinsOf(part)) {
       const key = pointKey(p);
       if (done.has(key)) continue;
       done.add(key);
@@ -1324,9 +1816,16 @@ function conduitsOf(parts, branchByPart, wireFlows, epsilon) {
       const br = branchByPart.get(part.id);
       if (!br) continue;
       const geo = geometry(part);
-      const h = bodyHalf(part.type, geo.len);
-      add(geo.A, { x: geo.cx - geo.ux * h, y: geo.cy - geo.uy * h }, br.current);     // lead at a
-      add({ x: geo.cx + geo.ux * h, y: geo.cy + geo.uy * h }, geo.B, br.current);     // lead at b
+      if (part.type === 'opamp') {
+        // br.current is the current INTO the output pin; the op-amp delivers its negative
+        add(localToWorld(geo, OPAMP.tip, 0), geo.C, -br.current);
+      } else if (part.type === 'switch' && part.closed) {
+        add(geo.A, geo.B, br.current);                                              // a closed switch conducts end to end
+      } else {
+        const h = bodyHalf(part.type, geo.len);
+        add(geo.A, { x: geo.cx - geo.ux * h, y: geo.cy - geo.uy * h }, br.current);     // lead at a
+        add({ x: geo.cx + geo.ux * h, y: geo.cy + geo.uy * h }, geo.B, br.current);     // lead at b
+      }
     }
   }
   return list;
@@ -1370,19 +1869,24 @@ function animFrame(timestamp) {
   anim.raf = requestAnimationFrame(animFrame);
 }
 
-function drawArrow(layer, conduit) {
+/* the direction arrow drawn in the middle of a conduit, as four points */
+function arrowPoints(conduit) {
   const mx = (conduit.P.x + conduit.Q.x) / 2;
   const my = (conduit.P.y + conduit.Q.y) / 2;
   const { ux, uy } = conduit;
   const nx = -uy;
   const ny = ux;
-  const pts = [
+  return [
     [mx + ux * 7, my + uy * 7],                                   // tip
     [mx - ux * 5 + nx * 6, my - uy * 5 + ny * 6],
     [mx - ux * 2, my - uy * 2],                                   // notch
     [mx - ux * 5 - nx * 6, my - uy * 5 - ny * 6],
   ];
-  svgEl('polygon', { points: pts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' '), class: 'flow-arrow' }, layer);
+}
+
+function drawArrow(layer, conduit) {
+  const points = arrowPoints(conduit).map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+  svgEl('polygon', { points, class: 'flow-arrow' }, layer);
 }
 
 /* Only draws while the simulation is running */
@@ -1407,56 +1911,22 @@ function renderAnim() {
   if (!prefersReducedMotion()) anim.raf = requestAnimationFrame(animFrame);
 }
 
-/* --- node voltage badges and junction (current division) labels --- */
-function junctionAnchor(node, parts) {
-  const degree = new Map();
-  for (const p of parts) {
-    if (p.type === 'ground') continue;
-    for (const pt of [p.a, p.b]) degree.set(pointKey(pt), (degree.get(pointKey(pt)) || 0) + 1);
-  }
-  let best = node.points[0];
-  let bestDegree = -1;
-  for (const pt of node.points) {
-    const d = degree.get(pointKey(pt)) || 0;
-    if (d > bestDegree) { best = pt; bestDegree = d; }
-  }
-  return best;
-}
-
-function junctionLines(j) {
-  const line = (arrow) => (f) => `${arrow} ${f.name}  ${formatSI(f.current, 'A')}  ${percentText(f.percent)}`;
-  return [`${j.name}: ${formatSI(j.total, 'A')} through`, ...j.inflows.map(line('←')), ...j.outflows.map(line('→'))];
-}
-
+/* --- node voltage badges --- */
 function renderBadges() {
   const layer = layers.badges;
   layer.replaceChildren();
   const r = state.result;
-  if (!r || !r.ok) return;
+  if (!r || !r.ok || !state.options.nodeLabels) return;
 
-  if (state.options.nodeLabels) {
-    for (const node of r.nodes) {
-      if (node.id === 0 || node.points.length === 0 || node.voltage === null) continue;
-      const P = toPixel(node.points[0]);
-      const text = `${node.name} = ${formatSI(node.voltage, 'V')}`;
-      const width = text.length * 6.8 + 12;
-      svgEl('rect', { x: P.x + 8, y: P.y - 30, width, height: 20, rx: 6, class: 'badge-bg' }, layer);
-      const t = svgEl('text', { x: P.x + 14, y: P.y - 20, class: 'badge-text', 'text-anchor': 'start' }, layer);
-      t.textContent = text;
-    }
-  }
-
-  if (state.options.junctions) {
-    for (const j of junctionsOf(r)) {
-      const P = toPixel(junctionAnchor(r.nodes[j.node], state.parts));
-      const lines = junctionLines(j);
-      const width = Math.max(...lines.map((l) => l.length)) * 6.4 + 16;
-      svgEl('rect', { x: P.x + 10, y: P.y + 12, width, height: lines.length * 15 + 8, rx: 6, class: 'junction-bg' }, layer);
-      lines.forEach((line, i) => {
-        const t = svgEl('text', { x: P.x + 18, y: P.y + 12 + 12 + i * 15, class: i === 0 ? 'junction-head' : 'junction-text', 'text-anchor': 'start' }, layer);
-        t.textContent = line;
-      });
-    }
+  for (const node of r.nodes) {
+    if (node.id === 0 || node.points.length === 0 || node.voltage === null) continue;
+    const P = toPixel(node.points[0]);
+    const text = `${node.name} = ${formatSI(node.voltage, 'V')}`;
+    const width = text.length * 6.8 + 12;
+    // below and to the right of the point, so it stays clear of the part labels that sit above horizontal parts
+    svgEl('rect', { x: P.x + 8, y: P.y + 10, width, height: 20, rx: 6, class: 'badge-bg' }, layer);
+    const t = svgEl('text', { x: P.x + 14, y: P.y + 20, class: 'badge-text', 'text-anchor': 'start' }, layer);
+    t.textContent = text;
   }
 }
 
@@ -1471,7 +1941,11 @@ function renderOverlay() {
 
   if (state.tool === 'ground') {
     const g = svgEl('g', { class: 'part ground ghost' }, layer);
-    drawGroundSymbol(g, hp);
+    groundShapes(hp).forEach((s) => addSvgShape(g, s));
+    return;
+  }
+  if (state.tool === 'opamp') {                                    // one click places it: show where its pins would go
+    drawPart(layer, { type: 'opamp', ...defaultProps('opamp'), ...opampPins(state.hover, 0), name: '' }, true);
     return;
   }
   if (state.start) {
@@ -1479,7 +1953,7 @@ function renderOverlay() {
     svgEl('circle', { cx: sp.x, cy: sp.y, r: 5, class: 'start-dot' }, layer);
     if (!samePoint(state.start, state.hover)) {
       if (isAligned(state.start, state.hover)) {
-        const temp = { type: state.tool, a: state.start, b: state.hover, value: DEFAULT_VALUE[state.tool], name: '' };
+        const temp = { type: state.tool, a: state.start, b: state.hover, ...defaultProps(state.tool), name: '' };
         if (state.tool === 'wire') svgEl('line', { x1: sp.x, y1: sp.y, x2: hp.x, y2: hp.y, class: 'ghost-line' }, layer);
         else drawPart(layer, temp, true);
       } else {
@@ -1501,16 +1975,21 @@ function renderAll() {
    6. PANELS: properties, results, tabs, menus
    ========================================================== */
 const TOOL_HINTS = {
-  select: 'Click a component to select and edit it. Drag it to move it. Drag empty space to pan.',
+  select: 'Click a component to select and edit it. Drag it to move it. Drag empty space to pan. Double-click a switch to toggle it.',
   vsource: 'Voltage source: click the + terminal, then the − terminal. Esc cancels.',
   isource: 'Current source: click where the current starts, then where the arrow points. Esc cancels.',
   resistor: 'Resistor: click one end, then the other end (same row or column). Esc cancels.',
+  switch: 'Switch: click one end, then the other end. New switches are closed; double-click one (or press T) to open it.',
+  lamp: 'Lamp: click one end, then the other end. Its brightness follows the power it dissipates.',
+  diode: 'Diode: click the anode (the flat side of the triangle points away from it), then the cathode.',
+  opamp: 'Op-amp: click once. The − input is the upper pin, the + input the lower pin, the output points right. R rotates, F swaps the inputs.',
   wire: 'Wire: click the start, then each corner. Click the same point twice or press Esc to finish.',
   ground: 'Ground: click a grid point to place the 0 V reference.',
   voltmeter: 'Voltmeter: click the + point, then the − point. It measures the voltage between them.',
   ammeter: 'Ammeter: place it in series, or on top of a wire to replace it. First click is the + terminal.',
   delete: 'Delete: click a part to remove it.',
 };
+const EMPTY_HINT = 'The workspace is empty. Pick a component on the left, or load one of the Test circuits (top right).';
 
 function setHint(text, isError = false) {
   els.hint.textContent = text;
@@ -1527,7 +2006,11 @@ function notify(text, isError = false) {
 }
 
 function showTab(name) {
-  document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === name));
+  document.querySelectorAll('.tab').forEach((t) => {
+    const active = t.dataset.tab === name;
+    t.classList.toggle('active', active);
+    t.setAttribute('aria-selected', String(active));
+  });
   document.querySelectorAll('.tab-panel').forEach((p) => { p.hidden = p.id !== `tab-${name}`; });
 }
 
@@ -1538,8 +2021,33 @@ function updateHistoryButtons() {
 }
 
 /* --- Properties tab --- */
-const VALUE_NAME = { vsource: 'Voltage (V)', isource: 'Current (A)', resistor: 'Resistance (Ω)' };
-const VALUE_EXAMPLE = { vsource: '12, 5m, 1.5', isource: '10m, 250u, 2', resistor: '1k, 4.7k, 2.2M' };
+function resultRowsFor(part, br) {
+  const f = formatSI;
+  switch (part.type) {
+    case 'voltmeter': return [['Reading', f(br.voltage, 'V')]];
+    case 'ammeter': return [['Reading', f(br.current, 'A')]];
+    case 'switch': return [['State', br.closed ? 'Closed' : 'Open'], ['Voltage', f(br.voltage, 'V')], ['Current', f(br.current, 'A')]];
+    case 'lamp': return [
+      ['Voltage', f(br.voltage, 'V')], ['Current', f(br.current, 'A')], ['Power', f(br.power, 'W')],
+      ['Brightness', `${Math.round(br.brightness * 100)}% of rated${br.brightness > 1.0000001 ? ' (overloaded)' : ''}`],
+    ];
+    case 'diode': return [
+      ['State', br.state === 'on' ? 'Conducting' : 'Blocking'], ['Voltage', f(br.voltage, 'V')],
+      ['Current', f(br.current, 'A')], ['Power', f(br.power, 'W')],
+    ];
+    case 'opamp': return [
+      ['Output voltage', f(br.voltage, 'V')], ['V(+) − V(−)', f(br.vin, 'V')],
+      ['Output current', f(-br.current, 'A')], ['Mode', { lin: 'Linear', hi: 'Saturated high', lo: 'Saturated low' }[br.mode]],
+      ['Power', f(br.power, 'W')],
+    ];
+    default: {
+      const rows = [];
+      if (part.type === 'resistor') rows.push(['Resistance', f(part.value, 'Ω')]);
+      rows.push(['Voltage', f(br.voltage, 'V')], ['Current', f(br.current, 'A')], ['Power', f(br.power, 'W')]);
+      return rows;
+    }
+  }
+}
 
 function renderProps() {
   const box = els.props;
@@ -1556,10 +2064,17 @@ function renderProps() {
     html += `<label class="field">Name
       <input id="prop-name" value="${escapeHtml(part.name)}" maxlength="12" autocomplete="off" spellcheck="false"></label>`;
   }
-  if (part.type in VALUE_UNIT) {
-    html += `<label class="field">${VALUE_NAME[part.type]}
-      <input id="prop-value" value="${formatPlain(part.value)}" autocomplete="off" spellcheck="false">
-      <small>For example ${VALUE_EXAMPLE[part.type]}</small></label>`;
+  for (const def of PROPS[part.type] || []) {
+    html += `<label class="field">${def.label} (${def.q})
+      <input class="prop-number" data-key="${def.key}" value="${escapeHtml(formatEdit(part[def.key], def.q))}" autocomplete="off" spellcheck="false">
+      <small>For example ${def.example}</small></label>`;
+  }
+  if (part.type === 'switch') {
+    html += `<div class="field">State
+      <div class="segmented" role="group" aria-label="Switch state">
+        <button class="${part.closed ? '' : 'active'}" data-action="switch-open" aria-pressed="${!part.closed}">Open</button>
+        <button class="${part.closed ? 'active' : ''}" data-action="switch-close" aria-pressed="${part.closed}">Closed</button>
+      </div><small>Double-click the switch on the grid, or press T, to toggle it.</small></div>`;
   }
   html += '<p class="form-error" id="prop-error" role="alert"></p>';
 
@@ -1573,13 +2088,7 @@ function renderProps() {
   if (r && r.ok) {
     const br = state.branchByPart.get(part.id);
     if (br) {
-      const rows = [];
-      if (part.type === 'voltmeter') rows.push(['Reading', formatSI(br.voltage, 'V')]);
-      else if (part.type === 'ammeter') rows.push(['Reading', formatSI(br.current, 'A')]);
-      else {
-        if (part.type === 'resistor') rows.push(['Resistance', formatSI(part.value, 'Ω')]);
-        rows.push(['Voltage', formatSI(br.voltage, 'V')], ['Current', formatSI(br.current, 'A')], ['Power', formatSI(br.power, 'W')]);
-      }
+      const rows = resultRowsFor(part, br);
       html += `<h3>Result</h3><dl class="kv">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>`;
     } else if (part.type === 'wire') {
       html += `<h3>Result</h3><dl class="kv"><dt>Current a → b</dt><dd>${formatSI(state.wireFlows.get(part.id) || 0, 'A')}</dd></dl>`;
@@ -1604,88 +2113,273 @@ function commitName(text) {
   afterEdit();
 }
 
-function commitValue(text) {
+function commitProp(key, text) {
   const part = getPart(state.selectedId);
   if (!part) return;
   const value = parseValue(text);
   if (Number.isNaN(value)) { setPropError('Enter a number such as 12, 4.7k, 10m or 2.2u.'); return; }
-  if (part.type === 'resistor' && !(value > 0)) { setPropError('Resistance must be greater than 0 Ω. Use a wire for 0 Ω.'); return; }
-  if (Math.abs(value) > 1e12) { setPropError('That value is too large.'); return; }
-  if (value === part.value) { setPropError(''); return; }
+  const problem = propError(part.type, { ...part, [key]: value });
+  if (problem) { setPropError(problem); return; }
+  if (value === part[key]) { setPropError(''); return; }
   pushHistory();
-  part.value = value;
+  part[key] = value;
   afterEdit();
 }
 
-/* --- Results tab --- */
+function setSwitch(id, closed) {
+  const part = getPart(id);
+  if (!part || part.type !== 'switch' || part.closed === closed) return;
+  pushHistory();
+  part.closed = closed;
+  afterEdit();
+}
+
+/* --- result descriptions --- */
 function describeFlow(b, nodes) {
   if (b.current === 0) return 'no current';
+  if (b.type === 'opamp') {                                    // the branch runs output -> GND; the op-amp delivers the negative of it
+    return b.current < 0 ? `delivered into ${nodes[b.a].name}` : `sunk from ${nodes[b.a].name}`;
+  }
   return b.current > 0 ? `${nodes[b.a].name} → ${nodes[b.b].name}` : `${nodes[b.b].name} → ${nodes[b.a].name}`;
 }
 
+function deviceState(b) {
+  const f = formatSI;
+  switch (b.type) {
+    case 'switch': return b.closed ? 'Closed: ideal short, 0 V across it' : `Open: no current, ${f(b.voltage, 'V')} across it`;
+    case 'lamp': return `${Math.round(b.brightness * 100)}% of rated power (${f(b.power, 'W')} of ${f(b.rating, 'W')})${b.brightness > 1.0000001 ? ', overloaded' : ''}`;
+    case 'diode':
+      if (b.state === 'bypassed') return 'Bypassed by a wire';
+      return b.state === 'on' ? `Conducting: ${f(b.vf, 'V')} drop, ${f(b.current, 'A')}` : `Blocking: ${f(b.voltage, 'V')} across it, no current`;
+    case 'opamp': return b.mode === 'lin'
+      ? `Linear: output ${f(b.voltage, 'V')}, V(+) − V(−) = 0`
+      : `Saturated ${b.mode === 'hi' ? 'high' : 'low'}: output limited to ${f(b.voltage, 'V')}, V(+) − V(−) = ${f(b.vin, 'V')}`;
+    default: return '';
+  }
+}
+
+const residualText = (value, unit) => (Math.abs(value) < 1e-15 ? formatSI(0, unit) : formatSI(value, unit));
+const signedText = (value, unit) => `${value >= 0 ? '+' : ''}${formatSI(value, unit)}`;
+
+/* --- content blocks: one description of the results, shown on screen and written to reports ---
+   { t:'section', title, key, open, children }  { t:'h', text }  { t:'p', text }
+   { t:'banner', kind:'error'|'warn'|'ok'|'info', text }  { t:'kv', rows:[[k,v]] }
+   { t:'table', head, rows, align }  { t:'mono', lines }  { t:'graphs', items, cols } */
+function resultBlocks(r) {
+  if (!r.ok) return [{ t: 'banner', kind: 'error', text: `This circuit cannot be solved. ${r.error}` }];
+  const circuit = r.branches.filter((b) => CIRCUIT_TYPES.includes(b.type));
+  const meters = r.branches.filter((b) => b.type === 'voltmeter' || b.type === 'ammeter');
+  const states = r.branches.filter((b) => ['switch', 'lamp', 'diode', 'opamp'].includes(b.type));
+  const blocks = [];
+  if (r.warnings.length > 0) blocks.push({ t: 'banner', kind: 'warn', text: r.warnings.map(tokenText).join(' ') });
+  const whyNoReq = r.sourceCurrent === null ? 'n/a (needs exactly one source)'
+    : r.branches.some((b) => b.type === 'diode' || b.type === 'opamp') ? 'n/a (circuit has a diode or op-amp)' : 'n/a';
+  blocks.push({
+    t: 'section', title: 'Summary', key: 'summary', open: true, children: [{
+      t: 'kv', rows: [
+        ['Equivalent resistance', r.equivalentResistance === null ? whyNoReq : formatSI(r.equivalentResistance, 'Ω')],
+        ['Source current', r.sourceCurrent === null ? 'n/a (needs exactly one source)' : formatSI(r.sourceCurrent, 'A')],
+        ['Power supplied', formatSI(r.powerSupplied, 'W')],
+        ['Power absorbed', formatSI(r.powerAbsorbed, 'W')],
+      ],
+    }],
+  });
+  blocks.push({
+    t: 'section', title: 'Node voltages (relative to GND)', key: 'nodes', open: true, children: [{
+      t: 'table', head: ['Node', 'Voltage'], align: ['l', 'r'],
+      rows: r.nodes.filter((n) => n.solved).map((n) => [n.name, formatSI(n.voltage, 'V')]),
+    }],
+  });
+  blocks.push({
+    t: 'section', title: 'Components', key: 'components', open: true, children: [
+      {
+        t: 'table', head: ['Part', 'Resistance', 'Voltage', 'Current', 'Power'], align: ['l', 'r', 'r', 'r', 'r'],
+        rows: circuit.map((b) => [b.name, b.type === 'resistor' || b.type === 'lamp' ? formatSI(b.value, 'Ω') : '—', formatSI(b.voltage, 'V'), formatSI(b.current, 'A'),
+          { text: formatSI(b.power, 'W'), cls: b.power < 0 ? 'supply' : '' }]),
+      },
+      { t: 'p', text: 'Voltage = V(a) − V(b), current flows through the part from a to b. Power: positive = absorbed, negative = supplied. For an op-amp the voltage is its output relative to GND and a negative current means it delivers current (from its supply rails).' },
+    ],
+  });
+  if (states.length > 0) {
+    blocks.push({
+      t: 'section', title: 'Device states', key: 'states', open: true, children: [{
+        t: 'table', head: ['Part', 'Type', 'State'], align: ['l', 'l', 'l'],
+        rows: states.map((b) => [b.name, TYPE_LABEL[b.type], { text: deviceState(b), cls: 'wrap' }]),
+      }],
+    });
+  }
+  blocks.push({
+    t: 'section', title: 'Branch currents', key: 'branches', open: true, children: [{
+      t: 'table', head: ['Part', 'Current', 'Flows through the part'], align: ['l', 'r', 'l'],
+      rows: circuit.map((b) => [b.name, formatSI(Math.abs(b.current), 'A'), describeFlow(b, r.nodes)]),
+    }],
+  });
+  if (meters.length > 0) {
+    blocks.push({
+      t: 'section', title: 'Meters', key: 'meters', open: true, children: [{
+        t: 'table', head: ['Meter', 'Reading'], align: ['l', 'r'],
+        rows: meters.map((b) => [b.name, b.type === 'voltmeter' ? formatSI(b.voltage, 'V') : formatSI(b.current, 'A')]),
+      }],
+    });
+  }
+  return blocks;
+}
+
+function analysisBlocks(a, r) {
+  const blocks = [];
+  const fm = formatSI;
+
+  const vi = a.vi.slice(0, 12);
+  blocks.push({
+    t: 'section', title: 'V–I characteristics', key: 'vi', open: true, children: [
+      { t: 'p', text: 'Each graph is the law of one component with this circuit\'s operating point marked. A resistor or lamp is a straight line through the origin, an ideal voltage source a vertical line and an ideal current source a horizontal line. A closed switch is a vertical line at 0 V, an open switch a horizontal line at 0 A, and the diode blocks until V reaches Vf. The op-amp is not a two-terminal part, so its graph shows output voltage against V(+) − V(−). V = V(a) − V(b) and I flows through the part from a to b, so a source that delivers power has a negative current.' },
+      { t: 'graphs', items: vi, cols: 2 },
+      ...(a.vi.length > 12 ? [{ t: 'p', text: `Showing the first 12 of ${a.vi.length} components.` }] : []),
+    ],
+  });
+
+  const pw = a.power;
+  blocks.push({
+    t: 'section', title: 'Power analysis', key: 'power', open: true, children: [
+      {
+        t: 'kv', rows: [
+          ['Total power supplied', fm(pw.supplied, 'W')],
+          ['Total power absorbed', fm(pw.absorbed, 'W')],
+          ['Balance (supplied − absorbed)', residualText(pw.imbalance, 'W')],
+          ['Dissipated in resistors and lamps', fm(pw.resistive, 'W')],
+          ['Dissipated in diodes (Vf drop)', fm(pw.diodes, 'W')],
+          ['Absorbed by sources (charging)', fm(pw.charging, 'W')],
+          ['Efficiency (resistors and lamps ÷ supplied)', pw.efficiency === null ? 'n/a' : percentText(pw.efficiency)],
+        ],
+      },
+      { t: 'banner', kind: pw.balanced ? 'ok' : 'error', text: pw.balanced ? 'Power balance verified: the power supplied equals the power absorbed.' : 'The power does not balance.' },
+      {
+        t: 'table', head: ['Part', 'Role', 'Power', 'Share'], align: ['l', 'l', 'r', 'r'],
+        rows: pw.rows.map((row) => [row.name, row.role, { text: fm(row.power, 'W'), cls: row.power < 0 ? 'supply' : '' }, row.role === 'idle' ? '—' : percentText(row.share)]),
+      },
+      { t: 'p', text: 'Share = the part\'s percentage of the total power supplied (sources) or absorbed (everything else). An op-amp\'s output power is drawn from its supply rails, which are not drawn, and is counted as supplied power.' },
+      { t: 'graphs', items: [{ kind: 'power', rows: pw.rows, w: 340, h: 44 + pw.rows.length * 24 }], cols: 1 },
+    ],
+  });
+
+  blocks.push({
+    t: 'section', title: `KCL verification: ${a.kcl.pass ? 'every node balances' : 'MISMATCH'}`, key: 'kcl', open: false, children: [
+      { t: 'p', text: 'Kirchhoff\'s current law: the currents leaving a node add up to zero. A current into a part counts as leaving the node.' },
+      {
+        t: 'table', head: ['Node', 'Currents leaving the node', 'Sum', 'Check'], align: ['l', 'l', 'r', 'l'],
+        rows: a.kcl.rows.map((row) => [row.name, { text: row.terms.map((t) => `${t.name} ${fm(t.current, 'A')}`).join(',  '), cls: 'wrap' },
+          residualText(row.sum, 'A'), { text: row.pass ? '✓ pass' : '✗ fail', cls: row.pass ? 'pass' : 'fail' }]),
+      },
+    ],
+  });
+
+  const loops = a.kvl.loops.slice(0, 12);
+  blocks.push({
+    t: 'section', title: `KVL verification: ${a.kvl.count === 0 ? 'no loops' : a.kvl.pass ? 'every loop sums to zero' : 'MISMATCH'}`, key: 'kvl', open: false, children: [
+      { t: 'p', text: 'Kirchhoff\'s voltage law: the voltage drops around a closed loop add up to zero. Each part uses its own law where it has one (R × I for a resistor or lamp, E for a voltage source, Vf for a conducting diode, 0 V for a closed switch), so this checks the currents independently of the node voltages.' },
+      a.kvl.count === 0
+        ? { t: 'p', text: 'This circuit has no closed loop with more than one path, so there is nothing to check.' }
+        : {
+          t: 'table', head: ['Loop', 'Voltage drops around the loop', 'Sum', 'Check'], align: ['l', 'l', 'r', 'l'],
+          rows: loops.map((l, i) => [`${i + 1}`, { text: l.items.map((x) => `${x.name} ${signedText(x.drop, 'V')}`).join('  ·  '), cls: 'wrap' },
+            residualText(l.sum, 'V'), { text: l.pass ? '✓ pass' : '✗ fail', cls: l.pass ? 'pass' : 'fail' }]),
+        },
+      ...(a.kvl.count > 12 ? [{ t: 'p', text: `Showing the first 12 of ${a.kvl.count} independent loops.` }] : []),
+    ],
+  });
+
+  const stepBlocks = [{ t: 'p', text: 'How the solver found the answer, using the numbers of this circuit.' }];
+  a.steps.forEach((s, i) => {
+    stepBlocks.push({ t: 'h', text: `Step ${i + 1}: ${s.title}` });
+    s.text.forEach((text) => stepBlocks.push({ t: 'p', text }));
+    if (s.mono.length > 0) stepBlocks.push({ t: 'mono', lines: s.mono });
+  });
+  blocks.push({ t: 'section', title: 'Nodal analysis, step by step', key: 'steps', open: false, children: stepBlocks });
+  return blocks;
+}
+
+function blocksToHtml(blocks, graphs) {
+  const cell = (c) => (typeof c === 'object' && c !== null ? c : { text: String(c) });
+  return blocks.map((b) => {
+    switch (b.t) {
+      case 'section':
+        return `<details class="section" data-key="${escapeHtml(b.key || '')}"${b.open ? ' open' : ''}><summary>${escapeHtml(b.title)}</summary><div class="section-body">${blocksToHtml(b.children, graphs)}</div></details>`;
+      case 'h': return `<h4>${escapeHtml(b.text)}</h4>`;
+      case 'p': return `<p class="para">${escapeHtml(b.text)}</p>`;
+      case 'banner': return `<div class="${{ error: 'error-box', warn: 'warning-box', ok: 'ok-box', info: 'info-box' }[b.kind]}">${escapeHtml(b.text)}</div>`;
+      case 'kv': return `<dl class="kv">${b.rows.map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd>`).join('')}</dl>`;
+      case 'mono': return b.lines.length ? `<pre class="mono">${escapeHtml(b.lines.join('\n'))}</pre>` : '';
+      case 'table': {
+        const num = (i) => (b.align && b.align[i] === 'r' ? ' class="num"' : '');
+        const head = b.head.map((h, i) => `<th${num(i)}>${escapeHtml(h)}</th>`).join('');
+        const rows = b.rows.map((row) => `<tr>${row.map((raw, i) => {
+          const c = cell(raw);
+          const cls = [b.align && b.align[i] === 'r' ? 'num' : '', c.cls || ''].filter(Boolean).join(' ');
+          return `<td${cls ? ` class="${cls}"` : ''}>${escapeHtml(c.text)}</td>`;
+        }).join('')}</tr>`).join('');
+        return `<div class="table-wrap"><table><tr>${head}</tr>${rows}</table></div>`;
+      }
+      case 'graphs':
+        return `<div class="graph-grid">${b.items.map((spec) => {
+          graphs.push(spec);
+          return `<canvas class="graph" data-graph="${graphs.length - 1}" width="${spec.w}" height="${spec.h}" role="img" aria-label="${escapeHtml(spec.kind === 'power' ? 'Power by component' : `V-I graph of ${spec.name}`)}"></canvas>`;
+        }).join('')}</div>`;
+      default: return '';
+    }
+  }).join('');
+}
+
+/* Puts blocks into a panel, keeping the sections the user opened or closed */
+function renderBlocksInto(box, blocks, before = '') {
+  const wasOpen = new Map([...box.querySelectorAll('details.section')].map((d) => [d.dataset.key, d.open]));
+  const graphs = [];
+  box.innerHTML = before + blocksToHtml(blocks, graphs);
+  box.querySelectorAll('details.section').forEach((d) => { if (wasOpen.has(d.dataset.key)) d.open = wasOpen.get(d.dataset.key); });
+
+  const C = themeColors();
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  box.querySelectorAll('canvas.graph').forEach((canvas) => {
+    const spec = graphs[Number(canvas.dataset.graph)];
+    canvas.width = Math.round(spec.w * dpr);
+    canvas.height = Math.round(spec.h * dpr);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    drawGraph(ctx, spec, spec.w, spec.h, C);
+  });
+}
+
+/* --- Results tab --- */
 function renderResults() {
   const r = state.result;
-  let html = '';
-
+  let before = '';
   if (state.testInfo) {
-    html += `<div class="info-box"><strong>Test circuit: ${escapeHtml(state.testInfo.title)}</strong>
-      <br>Hand calculation: ${escapeHtml(state.testInfo.expected)}</div>`;
+    before = `<div class="info-box"><strong>Test circuit: ${escapeHtml(state.testInfo.title)}</strong>
+      <br>Hand calculation: ${escapeHtml(tokenText(state.testInfo.expected))}</div>`;
   }
-
   if (!r) {
-    html += '<p class="muted">Press <strong>Run</strong> to solve the circuit.</p>';
-  } else if (!r.ok) {
-    html += `<div class="error-box"><strong>This circuit cannot be solved</strong><br>${escapeHtml(r.error)}</div>`;
-  } else {
-    const circuit = r.branches.filter((b) => b.type === 'vsource' || b.type === 'isource' || b.type === 'resistor');
-    const meters = r.branches.filter((b) => b.type === 'voltmeter' || b.type === 'ammeter');
-
-    html += `<dl class="summary">
-      <div><dt>Equivalent resistance</dt><dd>${r.equivalentResistance === null ? 'n/a' : formatSI(r.equivalentResistance, 'Ω')}</dd></div>
-      <div><dt>Source current</dt><dd>${r.sourceCurrent === null ? 'n/a' : formatSI(r.sourceCurrent, 'A')}</dd></div>
-      <div><dt>Power supplied</dt><dd>${formatSI(r.powerSupplied, 'W')}</dd></div>
-      <div><dt>Power absorbed</dt><dd>${formatSI(r.powerAbsorbed, 'W')}</dd></div>
-    </dl>`;
-    if (r.equivalentResistance === null && r.sourceCurrent === null) {
-      html += '<p class="note">Equivalent resistance and source current are shown only when the circuit has exactly one source.</p>';
-    }
-    if (r.warnings.length > 0) {
-      html += `<div class="warning-box">${r.warnings.map(escapeHtml).join('<br>')}</div>`;
-    }
-
-    html += `<h3>Node voltages</h3><div class="table-wrap"><table>
-      <tr><th>Node</th><th class="num">Voltage (vs GND)</th></tr>
-      ${r.nodes.map((n) => `<tr><td>${n.name}</td><td class="num">${formatSI(n.voltage, 'V')}</td></tr>`).join('')}
-    </table></div>`;
-
-    html += `<h3>Components</h3><div class="table-wrap"><table>
-      <tr><th>Part</th><th class="num">R</th><th class="num">Voltage</th><th class="num">Current</th><th class="num">Power</th></tr>
-      ${circuit.map((b) => `<tr>
-        <td>${escapeHtml(b.name)}</td>
-        <td class="num">${b.type === 'resistor' ? formatSI(b.value, 'Ω') : '—'}</td>
-        <td class="num">${formatSI(b.voltage, 'V')}</td>
-        <td class="num">${formatSI(b.current, 'A')}</td>
-        <td class="num ${b.power < 0 ? 'supply' : ''}">${formatSI(b.power, 'W')}</td></tr>`).join('')}
-    </table></div>
-    <p class="note">Power: positive = absorbed, negative (green) = supplied.</p>`;
-
-    html += `<h3>Branch currents</h3><div class="table-wrap"><table>
-      <tr><th>Part</th><th class="num">Current</th><th>Flows through the part</th></tr>
-      ${circuit.map((b) => `<tr><td>${escapeHtml(b.name)}</td>
-        <td class="num">${formatSI(Math.abs(b.current), 'A')}</td><td>${describeFlow(b, r.nodes)}</td></tr>`).join('')}
-    </table></div>`;
-
-    if (meters.length > 0) {
-      html += `<h3>Meters</h3><div class="table-wrap"><table>
-        <tr><th>Meter</th><th class="num">Reading</th></tr>
-        ${meters.map((b) => `<tr><td>${escapeHtml(b.name)}</td><td class="num">${
-          b.type === 'voltmeter' ? formatSI(b.voltage, 'V') : formatSI(b.current, 'A')}</td></tr>`).join('')}
-      </table></div>`;
-    }
-    html += `<p class="note">Voltages are relative to GND. Directions show conventional current through each part
-      (inside a source it runs from − to +). Wires are ideal, so they carry whatever current the circuit needs.</p>`;
+    els.results.innerHTML = `${before}<p class="muted">${state.parts.length === 0
+      ? 'The workspace is empty. Build a circuit or load a test circuit, then press <strong>Run</strong>.'
+      : 'Press <strong>Run</strong> to solve the circuit.'}</p>`;
+    return;
   }
-  els.results.innerHTML = html;
+  renderBlocksInto(els.results, resultBlocks(r), before);
+}
+
+/* --- Analysis tab --- */
+function renderAnalysis() {
+  const box = els.analysis;
+  if (!box) return;
+  const r = state.result;
+  if (!r) {
+    box.innerHTML = '<p class="muted">Press <strong>Run</strong> to solve the circuit. This tab then shows V–I graphs, power analysis, KCL and KVL checks and the step-by-step nodal analysis.</p>';
+    return;
+  }
+  if (!r.ok) {
+    box.innerHTML = `<div class="error-box"><strong>This circuit cannot be solved</strong><br>${escapeHtml(r.error)}</div>`;
+    return;
+  }
+  renderBlocksInto(box, analysisBlocks(analyzeCircuit(r), r));
 }
 
 /* --- graphs (drawn on a canvas, so the screen and the exports share one implementation) --- */
@@ -1696,20 +2390,64 @@ function niceCeil(x) {
   return (f <= 1.0000001 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * Math.pow(10, exp);
 }
 
+/* The curve of one component in graph coordinates. xmax / ymax are the half-ranges of the axes;
+   segs are polylines of [x, y] points; pt is the operating point. */
+function viModel(spec) {
+  const V = spec.voltage;
+  const I = spec.current;
+  const aV = Math.abs(V) || 0;
+  const aI = Math.abs(I) || 0;
+  const base = { xq: 'V', yq: 'A', xlab: 'V', ylab: 'I', pt: [V, I] };
+  switch (spec.type) {
+    case 'resistor':
+    case 'lamp': {
+      const xmax = niceCeil(aV * 1.3 || 1);
+      const ymax = xmax / spec.value;
+      return { ...base, xmax, ymax, segs: [[[-xmax, -ymax], [xmax, ymax]]], law: `I = V / ${formatSI(spec.value, 'Ω')}` };
+    }
+    case 'vsource': {
+      const ymax = niceCeil(aI * 1.5 || 1e-3);
+      return { ...base, xmax: niceCeil(Math.abs(spec.value) * 1.3 || 1), ymax, segs: [[[spec.value, -ymax], [spec.value, ymax]]], law: `V = ${formatSI(spec.value, 'V')} for any current` };
+    }
+    case 'isource': {
+      const xmax = niceCeil(aV * 1.3 || 1);
+      return { ...base, xmax, ymax: niceCeil(Math.abs(spec.value) * 1.5 || 1e-3), segs: [[[-xmax, spec.value], [xmax, spec.value]]], law: `I = ${formatSI(spec.value, 'A')} for any voltage` };
+    }
+    case 'diode': {
+      const xmax = niceCeil(Math.max(aV, spec.vf) * 1.3 || 1);
+      const ymax = niceCeil(aI * 1.5 || 1e-3);
+      return { ...base, xmax, ymax, segs: [[[-xmax, 0], [spec.vf, 0], [spec.vf, ymax]]], law: `blocks below Vf = ${formatSI(spec.vf, 'V')}, V = Vf when conducting` };
+    }
+    case 'switch': {
+      const xmax = niceCeil(aV * 1.3 || 1);
+      const ymax = niceCeil(aI * 1.5 || 1e-3);
+      return {
+        ...base, xmax, ymax,
+        segs: [spec.closed ? [[0, -ymax], [0, ymax]] : [[-xmax, 0], [xmax, 0]]],
+        law: spec.closed ? 'closed: V = 0 for any current' : 'open: I = 0 for any voltage',
+      };
+    }
+    default: {                                                  // op-amp: output voltage against V(+) - V(-)
+      const xmax = niceCeil(Math.abs(spec.vin || 0) * 1.5 || 1);
+      const ymax = niceCeil(Math.max(Math.abs(spec.vmax), Math.abs(spec.vmin), aV) * 1.2 || 1);
+      return {
+        xq: 'V', yq: 'V', xlab: 'V(+)−V(−)', ylab: 'Vout', pt: [spec.vin, V], xmax, ymax,
+        segs: [[[-xmax, spec.vmin], [0, spec.vmin], [0, spec.vmax], [xmax, spec.vmax]]],
+        law: `ideal, output limited to ${formatSI(spec.vmin, 'V')} … ${formatSI(spec.vmax, 'V')}`,
+      };
+    }
+  }
+}
+
 /* V-I characteristic of one component with its operating point */
 function drawViGraph(ctx, spec, w, h, C) {
   const m = { l: 62, r: 16, t: 40, b: 28 };
   const pw = w - m.l - m.r;
   const ph = h - m.t - m.b;
-  const V = spec.voltage;
-  const I = spec.current;
-  let vmax;
-  let imax;
-  if (spec.type === 'resistor') { vmax = niceCeil(Math.abs(V) * 1.3 || 1); imax = vmax / spec.value; }
-  else if (spec.type === 'vsource') { vmax = niceCeil(Math.abs(spec.value) * 1.3 || 1); imax = niceCeil(Math.abs(I) * 1.5 || 1e-3); }
-  else { imax = niceCeil(Math.abs(spec.value) * 1.5 || 1e-3); vmax = niceCeil(Math.abs(V) * 1.3 || 1); }
-  const X = (v) => m.l + ((v + vmax) / (2 * vmax)) * pw;
-  const Y = (i) => m.t + ((imax - i) / (2 * imax)) * ph;
+  const model = viModel(spec);
+  const { xmax, ymax } = model;
+  const X = (v) => m.l + ((v + xmax) / (2 * xmax)) * pw;
+  const Y = (i) => m.t + ((ymax - i) / (2 * ymax)) * ph;
 
   ctx.save();
   ctx.fillStyle = C.bg;
@@ -1718,8 +2456,8 @@ function drawViGraph(ctx, spec, w, h, C) {
   ctx.strokeStyle = C.border;
   ctx.lineWidth = 1;
   for (const f of [-1, -0.5, 0.5, 1]) {
-    ctx.beginPath(); ctx.moveTo(X(f * vmax), m.t); ctx.lineTo(X(f * vmax), m.t + ph); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(m.l, Y(f * imax)); ctx.lineTo(m.l + pw, Y(f * imax)); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(X(f * xmax), m.t); ctx.lineTo(X(f * xmax), m.t + ph); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(m.l, Y(f * ymax)); ctx.lineTo(m.l + pw, Y(f * ymax)); ctx.stroke();
   }
   ctx.strokeStyle = C.muted;
   ctx.lineWidth = 1.5;
@@ -1730,56 +2468,57 @@ function drawViGraph(ctx, spec, w, h, C) {
   ctx.font = `10px ${FONT.sans}`;
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'center';
-  for (const f of [-1, -0.5, 0.5, 1]) ctx.fillText(formatSI(f * vmax, 'V'), X(f * vmax), h - m.b + 13);
+  for (const f of [-1, -0.5, 0.5, 1]) ctx.fillText(formatSI(f * xmax, model.xq), X(f * xmax), h - m.b + 13);
   ctx.textAlign = 'right';
-  for (const f of [-1, -0.5, 0.5, 1]) ctx.fillText(formatSI(f * imax, 'A'), m.l - 5, Y(f * imax));
+  for (const f of [-1, -0.5, 0.5, 1]) ctx.fillText(formatSI(f * ymax, model.yq), m.l - 5, Y(f * ymax));
   ctx.textAlign = 'left';
   ctx.font = `600 11px ${FONT.sans}`;
-  ctx.fillText('I', X(0) + 6, m.t + 8);
+  ctx.fillText(model.ylab, X(0) + 6, m.t + 8);
   ctx.textAlign = 'right';
-  ctx.fillText('V', m.l + pw - 4, Y(0) - 9);
+  ctx.fillText(model.xlab, m.l + pw - 4, Y(0) - 9);
 
   ctx.textAlign = 'left';
   ctx.fillStyle = C.text;
   ctx.font = `600 12px ${FONT.sans}`;
-  ctx.fillText(`${spec.name} · ${TYPE_LABEL[spec.type]}`, 8, 12);
+  ctx.fillText(`${spec.name} · ${spec.type === 'opamp' ? 'Op-amp transfer curve' : TYPE_LABEL[spec.type]}`, 8, 12);
   ctx.fillStyle = C.muted;
   ctx.font = `11px ${FONT.sans}`;
-  const law = spec.type === 'resistor' ? `I = V / ${formatSI(spec.value, 'Ω')}`
-    : spec.type === 'vsource' ? `V = ${formatSI(spec.value, 'V')} for any current`
-      : `I = ${formatSI(spec.value, 'A')} for any voltage`;
-  ctx.fillText(law, 8, 28);
+  ctx.fillText(model.law, 8, 28);
 
   ctx.save();                                           // the characteristic
   ctx.beginPath(); ctx.rect(m.l, m.t, pw, ph); ctx.clip();
   ctx.strokeStyle = C.accent;
   ctx.lineWidth = 2.2;
-  ctx.beginPath();
-  if (spec.type === 'resistor') { ctx.moveTo(X(-vmax), Y(-imax)); ctx.lineTo(X(vmax), Y(imax)); }
-  else if (spec.type === 'vsource') { ctx.moveTo(X(spec.value), Y(imax)); ctx.lineTo(X(spec.value), Y(-imax)); }
-  else { ctx.moveTo(X(-vmax), Y(spec.value)); ctx.lineTo(X(vmax), Y(spec.value)); }
-  ctx.stroke();
+  ctx.lineJoin = 'round';
+  for (const seg of model.segs) {
+    ctx.beginPath();
+    seg.forEach(([sx, sy], i) => (i === 0 ? ctx.moveTo(X(sx), Y(sy)) : ctx.lineTo(X(sx), Y(sy))));
+    ctx.stroke();
+  }
   ctx.restore();
 
-  const px = X(V);                                      // operating point
-  const py = Y(I);
-  ctx.fillStyle = C.flow;
-  ctx.strokeStyle = C.bg;
-  ctx.lineWidth = 2;
-  ctx.beginPath(); ctx.arc(px, py, 5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
-  const text = `(${formatSI(V, 'V')}, ${formatSI(I, 'A')})`;
-  ctx.font = `600 11px ${FONT.sans}`;
-  const tw = ctx.measureText(text).width;
-  const rightSide = px + 9 + tw <= w - 4;
-  ctx.textAlign = rightSide ? 'left' : 'right';
-  const tx = rightSide ? px + 9 : px - 9;
-  const ty = py - 11 < m.t + 6 ? py + 13 : py - 11;
-  ctx.lineJoin = 'round';
-  ctx.lineWidth = 4;
-  ctx.strokeStyle = C.bg;
-  ctx.strokeText(text, tx, ty);                          // halo, so the text stays readable over the curve
-  ctx.fillStyle = C.text;
-  ctx.fillText(text, tx, ty);
+  const [ptx, pty] = model.pt;
+  if (Number.isFinite(ptx) && Number.isFinite(pty)) {
+    const px = X(ptx);                                  // operating point
+    const py = Y(pty);
+    ctx.fillStyle = C.flow;
+    ctx.strokeStyle = C.bg;
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(px, py, 5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    const text = `(${formatSI(ptx, model.xq)}, ${formatSI(pty, model.yq)})`;
+    ctx.font = `600 11px ${FONT.sans}`;
+    const tw = ctx.measureText(text).width;
+    const rightSide = px + 9 + tw <= w - 4;
+    ctx.textAlign = rightSide ? 'left' : 'right';
+    const tx = rightSide ? px + 9 : px - 9;
+    const ty = py - 11 < m.t + 6 ? py + 13 : py - 11;
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = C.bg;
+    ctx.strokeText(text, tx, ty);                          // halo, so the text stays readable over the curve
+    ctx.fillStyle = C.text;
+    ctx.fillText(text, tx, ty);
+  }
   ctx.restore();
 }
 
@@ -1839,235 +2578,60 @@ function themeColors() {
   };
 }
 
-/* --- content blocks: one description of the results, shown on screen and written to reports ---
-   { t:'section', title, key, open, children }  { t:'h', text }  { t:'p', text }
-   { t:'banner', kind:'error'|'warn'|'ok'|'info', text }  { t:'kv', rows:[[k,v]] }
-   { t:'table', head, rows, align }  { t:'mono', lines }  { t:'graphs', items, cols } */
-const residualText = (value, unit) => (Math.abs(value) < 1e-15 ? `0 ${unit}` : formatSI(value, unit));
-const signedText = (value, unit) => `${value >= 0 ? '+' : ''}${formatSI(value, unit)}`;
-
-function resultBlocks(r) {
-  if (!r.ok) return [{ t: 'banner', kind: 'error', text: `This circuit cannot be solved. ${r.error}` }];
-  const circuit = r.branches.filter((b) => CIRCUIT_TYPES.includes(b.type));
-  const meters = r.branches.filter((b) => b.type === 'voltmeter' || b.type === 'ammeter');
-  const blocks = [];
-  if (r.warnings.length > 0) blocks.push({ t: 'banner', kind: 'warn', text: r.warnings.join(' ') });
-  blocks.push({
-    t: 'section', title: 'Summary', key: 'summary', open: true, children: [{
-      t: 'kv', rows: [
-        ['Equivalent resistance', r.equivalentResistance === null ? 'n/a (needs exactly one source)' : formatSI(r.equivalentResistance, 'Ω')],
-        ['Source current', r.sourceCurrent === null ? 'n/a (needs exactly one source)' : formatSI(r.sourceCurrent, 'A')],
-        ['Power supplied', formatSI(r.powerSupplied, 'W')],
-        ['Power absorbed', formatSI(r.powerAbsorbed, 'W')],
-      ],
-    }],
-  });
-  blocks.push({
-    t: 'section', title: 'Node voltages (relative to GND)', key: 'nodes', open: true, children: [{
-      t: 'table', head: ['Node', 'Voltage'], align: ['l', 'r'],
-      rows: r.nodes.filter((n) => n.solved).map((n) => [n.name, formatSI(n.voltage, 'V')]),
-    }],
-  });
-  blocks.push({
-    t: 'section', title: 'Components', key: 'components', open: true, children: [
-      {
-        t: 'table', head: ['Part', 'Resistance', 'Voltage', 'Current', 'Power'], align: ['l', 'r', 'r', 'r', 'r'],
-        rows: circuit.map((b) => [b.name, b.type === 'resistor' ? formatSI(b.value, 'Ω') : '—', formatSI(b.voltage, 'V'), formatSI(b.current, 'A'),
-          { text: formatSI(b.power, 'W'), cls: b.power < 0 ? 'supply' : '' }]),
-      },
-      { t: 'p', text: 'Voltage = V(a) − V(b), current flows through the part from a to b. Power: positive = absorbed, negative = supplied.' },
-    ],
-  });
-  blocks.push({
-    t: 'section', title: 'Branch currents', key: 'branches', open: true, children: [{
-      t: 'table', head: ['Part', 'Current', 'Flows through the part'], align: ['l', 'r', 'l'],
-      rows: circuit.map((b) => [b.name, formatSI(Math.abs(b.current), 'A'), describeFlow(b, r.nodes)]),
-    }],
-  });
-  if (meters.length > 0) {
-    blocks.push({
-      t: 'section', title: 'Meters', key: 'meters', open: true, children: [{
-        t: 'table', head: ['Meter', 'Reading'], align: ['l', 'r'],
-        rows: meters.map((b) => [b.name, b.type === 'voltmeter' ? formatSI(b.voltage, 'V') : formatSI(b.current, 'A')]),
-      }],
-    });
-  }
-  return blocks;
-}
-
-function analysisBlocks(a, r, opts = {}) {
-  const blocks = [];
-  const fm = formatSI;
-
-  const vi = a.vi.slice(0, 12);
-  blocks.push({
-    t: 'section', title: 'V–I characteristics', key: 'vi', open: true, children: [
-      { t: 'p', text: 'Each graph is the law of one component with this circuit\'s operating point marked. A resistor is a straight line through the origin, an ideal voltage source is a vertical line and an ideal current source is a horizontal line. V = V(a) − V(b) and I flows through the part from a to b, so a source that delivers power has a negative current.' },
-      { t: 'graphs', items: vi, cols: 2 },
-      ...(a.vi.length > 12 ? [{ t: 'p', text: `Showing the first 12 of ${a.vi.length} components.` }] : []),
-    ],
-  });
-
-  const pw = a.power;
-  blocks.push({
-    t: 'section', title: 'Power analysis', key: 'power', open: true, children: [
-      {
-        t: 'kv', rows: [
-          ['Total power supplied', fm(pw.supplied, 'W')],
-          ['Total power absorbed', fm(pw.absorbed, 'W')],
-          ['Balance (supplied − absorbed)', residualText(pw.imbalance, 'W')],
-          ['Dissipated in resistors', fm(pw.resistive, 'W')],
-          ['Absorbed by sources (charging)', fm(pw.charging, 'W')],
-          ['Efficiency (resistors ÷ supplied)', pw.efficiency === null ? 'n/a' : percentText(pw.efficiency)],
-        ],
-      },
-      { t: 'banner', kind: pw.balanced ? 'ok' : 'error', text: pw.balanced ? 'Power balance verified: the power supplied equals the power absorbed.' : 'The power does not balance.' },
-      {
-        t: 'table', head: ['Part', 'Role', 'Power', 'Share'], align: ['l', 'l', 'r', 'r'],
-        rows: pw.rows.map((row) => [row.name, row.role, { text: fm(row.power, 'W'), cls: row.power < 0 ? 'supply' : '' }, row.role === 'idle' ? '—' : percentText(row.share)]),
-      },
-      { t: 'p', text: 'Share = the part\'s percentage of the total power supplied (sources) or absorbed (everything else).' },
-      { t: 'graphs', items: [{ kind: 'power', rows: pw.rows, w: 340, h: 44 + pw.rows.length * 24 }], cols: 1 },
-    ],
-  });
-
-  blocks.push({
-    t: 'section', title: `KCL verification: ${a.kcl.pass ? 'every node balances' : 'MISMATCH'}`, key: 'kcl', open: false, children: [
-      { t: 'p', text: 'Kirchhoff\'s current law: the currents leaving a node add up to zero. A current into a part counts as leaving the node.' },
-      {
-        t: 'table', head: ['Node', 'Currents leaving the node', 'Sum', 'Check'], align: ['l', 'l', 'r', 'l'],
-        rows: a.kcl.rows.map((row) => [row.name, { text: row.terms.map((t) => `${t.name} ${fm(t.current, 'A')}`).join(',  '), cls: 'wrap' },
-          residualText(row.sum, 'A'), { text: row.pass ? '✓ pass' : '✗ fail', cls: row.pass ? 'pass' : 'fail' }]),
-      },
-    ],
-  });
-
-  const loops = a.kvl.loops.slice(0, 12);
-  blocks.push({
-    t: 'section', title: `KVL verification: ${a.kvl.count === 0 ? 'no loops' : a.kvl.pass ? 'every loop sums to zero' : 'MISMATCH'}`, key: 'kvl', open: false, children: [
-      { t: 'p', text: 'Kirchhoff\'s voltage law: the voltage drops around a closed loop add up to zero. Each part uses its own law (R × I for a resistor, E for a voltage source), so this checks the currents independently of the node voltages.' },
-      a.kvl.count === 0
-        ? { t: 'p', text: 'This circuit has no closed loop with more than one path, so there is nothing to check.' }
-        : {
-          t: 'table', head: ['Loop', 'Voltage drops around the loop', 'Sum', 'Check'], align: ['l', 'l', 'r', 'l'],
-          rows: loops.map((l, i) => [`${i + 1}`, { text: l.items.map((x) => `${x.name} ${signedText(x.drop, 'V')}`).join('  ·  '), cls: 'wrap' },
-            residualText(l.sum, 'V'), { text: l.pass ? '✓ pass' : '✗ fail', cls: l.pass ? 'pass' : 'fail' }]),
-        },
-      ...(a.kvl.count > 12 ? [{ t: 'p', text: `Showing the first 12 of ${a.kvl.count} independent loops.` }] : []),
-    ],
-  });
-
-  if (opts.junctions) {
-    const rows = [];
-    for (const j of a.junctions) {
-      for (const f of j.inflows) rows.push([j.name, 'in', f.name, fm(f.current, 'A'), percentText(f.percent)]);
-      for (const f of j.outflows) rows.push([j.name, 'out', f.name, fm(f.current, 'A'), percentText(f.percent)]);
-    }
-    blocks.push({
-      t: 'section', title: 'Current division at junctions', key: 'junctions', open: true, children: rows.length === 0
-        ? [{ t: 'p', text: 'No node in this circuit joins three or more current-carrying branches.' }]
-        : [
-          { t: 'p', text: 'At a junction the current entering the node splits among the branches that leave it (or several branches merge into one). The percentage is each branch\'s share of the total current through the node.' },
-          { t: 'table', head: ['Junction', 'Flow', 'Branch', 'Current', 'Share'], align: ['l', 'l', 'l', 'r', 'r'], rows },
-        ],
-    });
-  } else if (!opts.forReport) {
-    blocks.push({ t: 'section', title: 'Current division at junctions', key: 'junctions', open: false, children: [{ t: 'p', text: 'Switch on "Show current division at junctions" in the Options tab to see how the current splits at each junction, on the grid and in a table here.' }] });
-  }
-
-  const stepBlocks = [{ t: 'p', text: 'How the solver found the answer, using the numbers of this circuit.' }];
-  a.steps.forEach((s, i) => {
-    stepBlocks.push({ t: 'h', text: `Step ${i + 1}: ${s.title}` });
-    s.text.forEach((text) => stepBlocks.push({ t: 'p', text }));
-    if (s.mono.length > 0) stepBlocks.push({ t: 'mono', lines: s.mono });
-  });
-  blocks.push({ t: 'section', title: 'Nodal analysis, step by step', key: 'steps', open: false, children: stepBlocks });
-  return blocks;
-}
-
-function blocksToHtml(blocks, graphs) {
-  const cell = (c) => (typeof c === 'object' && c !== null ? c : { text: String(c) });
-  return blocks.map((b) => {
-    switch (b.t) {
-      case 'section':
-        return `<details class="section" data-key="${escapeHtml(b.key || '')}"${b.open ? ' open' : ''}><summary>${escapeHtml(b.title)}</summary><div class="section-body">${blocksToHtml(b.children, graphs)}</div></details>`;
-      case 'h': return `<h4>${escapeHtml(b.text)}</h4>`;
-      case 'p': return `<p class="para">${escapeHtml(b.text)}</p>`;
-      case 'banner': return `<div class="${{ error: 'error-box', warn: 'warning-box', ok: 'ok-box', info: 'info-box' }[b.kind]}">${escapeHtml(b.text)}</div>`;
-      case 'kv': return `<dl class="kv">${b.rows.map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd>`).join('')}</dl>`;
-      case 'mono': return b.lines.length ? `<pre class="mono">${escapeHtml(b.lines.join('\n'))}</pre>` : '';
-      case 'table': {
-        const num = (i) => (b.align && b.align[i] === 'r' ? ' class="num"' : '');
-        const head = b.head.map((h, i) => `<th${num(i)}>${escapeHtml(h)}</th>`).join('');
-        const rows = b.rows.map((row) => `<tr>${row.map((raw, i) => {
-          const c = cell(raw);
-          const cls = [b.align && b.align[i] === 'r' ? 'num' : '', c.cls || ''].filter(Boolean).join(' ');
-          return `<td${cls ? ` class="${cls}"` : ''}>${escapeHtml(c.text)}</td>`;
-        }).join('')}</tr>`).join('');
-        return `<div class="table-wrap"><table><tr>${head}</tr>${rows}</table></div>`;
-      }
-      case 'graphs':
-        return `<div class="graph-grid">${b.items.map((spec) => {
-          graphs.push(spec);
-          return `<canvas class="graph" data-graph="${graphs.length - 1}" width="${spec.w}" height="${spec.h}" role="img" aria-label="${escapeHtml(spec.kind === 'power' ? 'Power by component' : `V-I graph of ${spec.name}`)}"></canvas>`;
-        }).join('')}</div>`;
-      default: return '';
-    }
-  }).join('');
-}
-
-/* --- Analysis tab --- */
-function renderAnalysis() {
-  const box = els.analysis;
-  if (!box) return;
-  const r = state.result;
-  if (!r) {
-    box.innerHTML = '<p class="muted">Press <strong>Run</strong> to solve the circuit. This tab then shows V–I graphs, power analysis, KCL and KVL checks, current division and the step-by-step nodal analysis.</p>';
-    return;
-  }
-  if (!r.ok) {
-    box.innerHTML = `<div class="error-box"><strong>This circuit cannot be solved</strong><br>${escapeHtml(r.error)}</div>`;
-    return;
-  }
-
-  const wasOpen = new Map([...box.querySelectorAll('details.section')].map((d) => [d.dataset.key, d.open]));
-  const graphs = [];
-  box.innerHTML = blocksToHtml(analysisBlocks(analyzeCircuit(r), r, { junctions: state.options.junctions }), graphs);
-  box.querySelectorAll('details.section').forEach((d) => { if (wasOpen.has(d.dataset.key)) d.open = wasOpen.get(d.dataset.key); });
-
-  const C = themeColors();
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  box.querySelectorAll('canvas.graph').forEach((canvas) => {
-    const spec = graphs[Number(canvas.dataset.graph)];
-    canvas.width = Math.round(spec.w * dpr);
-    canvas.height = Math.round(spec.h * dpr);
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    drawGraph(ctx, spec, spec.w, spec.h, C);
-  });
-}
-
 /* --- themes --- */
 const THEMES = [
-  { id: 'light', label: 'Light' }, { id: 'midnight', label: 'Midnight' }, { id: 'graphite', label: 'Graphite' },
-  { id: 'lavender', label: 'Lavender' }, { id: 'retro', label: 'Retro' }, { id: 'sand', label: 'Warm Sand' },
+  { id: 'graphite', label: 'Graphite' }, { id: 'light', label: 'Light' }, { id: 'midnight', label: 'Midnight' },
 ];
 
 function applyTheme(theme) {
-  if (!THEMES.some((t) => t.id === theme)) theme = 'light';
+  if (!THEMES.some((t) => t.id === theme)) theme = 'graphite';
   document.documentElement.dataset.theme = theme;
   if (els.themeSelect) els.themeSelect.value = theme;
   try { localStorage.setItem('dcsim-theme', theme); } catch (e) { /* storage blocked: ignore */ }
   renderAnalysis();                                    // graphs use the theme colours
+  renderResults();
 }
 
 function initialTheme() {
   let saved = '';
   try { saved = localStorage.getItem('dcsim-theme') || ''; } catch (e) { saved = ''; }
-  if (saved === 'dark') saved = 'midnight';           // earlier versions stored "dark"
-  if (THEMES.some((t) => t.id === saved)) return saved;
-  return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'midnight' : 'light';
+  if (THEMES.some((t) => t.id === saved)) return saved;         // an unknown or removed theme falls back to the default
+  return 'graphite';
+}
+
+/* --- display units --- */
+function loadUnitPrefs() {
+  try {
+    const saved = JSON.parse(localStorage.getItem('dcsim-units') || '{}');
+    for (const base of Object.keys(UNIT_CHOICES)) setUnitPref(base, saved[base]);
+  } catch (e) { /* storage blocked or damaged: keep Auto */ }
+}
+
+function buildUnitSettings() {
+  els.unitGrid.innerHTML = Object.keys(UNIT_CHOICES).map((base) => `
+    <label class="field">${UNIT_QUANTITY[base]}
+      <select data-unit="${base}" aria-label="${UNIT_QUANTITY[base]} unit">
+        <option value="auto">Auto</option>
+        ${UNIT_CHOICES[base].map((u) => `<option value="${u}">${u}</option>`).join('')}
+      </select></label>`).join('');
+  els.unitGrid.querySelectorAll('select').forEach((sel) => {
+    sel.value = unitPrefs[sel.dataset.unit];
+    sel.addEventListener('change', () => {
+      setUnitPref(sel.dataset.unit, sel.value);
+      try { localStorage.setItem('dcsim-units', JSON.stringify(unitPrefs)); } catch (e) { /* ignore */ }
+      refreshDisplay();
+    });
+  });
+}
+
+/* Everything that writes numbers. Only the text changes; the solver results are untouched. */
+function refreshDisplay() {
+  renderParts();
+  renderBadges();
+  renderProps();
+  renderResults();
+  renderAnalysis();
+  if (!els.testsMenu.hidden) buildTestsMenu();
 }
 
 /* --- Run / Stop --- */
@@ -2090,11 +2654,12 @@ function buildTestsMenu() {
     <button class="menu-item" data-index="${i}">
       <strong>${i + 1}. ${escapeHtml(t.title)}</strong>
       <span>${escapeHtml(t.description)}</span>
-      <span class="expected">Expected: ${escapeHtml(t.expected)}</span>
+      <span class="expected">Expected: ${escapeHtml(tokenText(t.expected))}</span>
     </button>`).join('');
 }
 
 function setTestsMenu(open) {
+  if (open) buildTestsMenu();
   els.testsMenu.hidden = !open;
   els.testsBtn.setAttribute('aria-expanded', String(open));
 }
@@ -2136,6 +2701,7 @@ function afterEdit() {
   renderOverlay();
   renderProps();
   updateHistoryButtons();
+  if (state.parts.length === 0 && state.tool === 'select') setHint(EMPTY_HINT);
   if (keepRunning) runSolver(false);
 }
 
@@ -2170,7 +2736,7 @@ function setTool(tool) {
   state.hoverPartId = null;
   els.board.dataset.tool = tool;
   document.querySelectorAll('.tool').forEach((b) => b.classList.toggle('active', b.dataset.tool === tool));
-  setHint(TOOL_HINTS[tool]);
+  setHint(tool === 'select' && state.parts.length === 0 ? EMPTY_HINT : TOOL_HINTS[tool]);
   renderParts();
   renderOverlay();
 }
@@ -2191,23 +2757,31 @@ function deletePart(id) {
   afterEdit();
 }
 
-/* Rotate 90 degrees clockwise around the first terminal */
+/* Rotate 90 degrees clockwise: a two-terminal part about its first terminal, an op-amp about
+   the midpoint of its inputs */
 function rotatePart(id) {
   const part = getPart(id);
-  if (!part || !part.b) return;
-  const dx = part.b.x - part.a.x;
-  const dy = part.b.y - part.a.y;
-  const rotated = { x: part.a.x - dy, y: part.a.y + dx };
-  if (isOccupied(part.type, part.a, rotated, part.id)) {
+  if (!part || part.type === 'ground') return;
+  let next;
+  if (part.type === 'opamp') {
+    const mx = (part.a.x + part.b.x) / 2;
+    const my = (part.a.y + part.b.y) / 2;
+    const turn = (p) => ({ x: mx - (p.y - my), y: my + (p.x - mx) });
+    next = { a: turn(part.a), b: turn(part.b), c: turn(part.c) };
+  } else {
+    next = { a: part.a, b: { x: part.a.x - (part.b.y - part.a.y), y: part.a.y + (part.b.x - part.a.x) } };
+  }
+  if (isOccupied(part.type, next.a, next.b, part.id, next.c)) {
     setHint('Cannot rotate here: another part already sits in that position.', true);
     return;
   }
   pushHistory();
-  part.b = rotated;
+  Object.assign(part, next);
   afterEdit();
 }
 
-/* Swap the terminals: reverses a source's polarity, or a meter's / current source's direction */
+/* Swap the terminals: reverses a source's polarity, or a meter's / current source's / diode's
+   direction, or an op-amp's inputs */
 function flipPart(id) {
   const part = getPart(id);
   if (!part || !(part.type in FLIP_LABEL)) return;
@@ -2225,25 +2799,46 @@ function distanceToSegment(px, py, A, B) {
   return Math.hypot(px - (A.x + t * dx), py - (A.y + t * dy));
 }
 
+/* distance from a world point to a part (0 = on it) */
+function distanceToPart(part, wx, wy) {
+  const A = toPixel(part.a);
+  if (part.type === 'ground') return distanceToSegment(wx, wy, A, { x: A.x, y: A.y + 24 });
+  if (part.type === 'opamp') {
+    const geo = geometry(part);
+    const dx = wx - geo.cx;
+    const dy = wy - geo.cy;
+    const lx = dx * geo.ux + dy * geo.uy;                                    // the point in the op-amp's own frame
+    const ly = -dx * geo.uy + dy * geo.ux;
+    const { lead, half, tip, pin } = OPAMP;
+    if (lx >= lead && lx <= tip && Math.abs(ly) <= half * (1 - (lx - lead) / (tip - lead))) return 0;     // inside the triangle
+    const edges = [
+      [{ x: 0, y: -50 }, { x: lead, y: -50 }], [{ x: 0, y: 50 }, { x: lead, y: 50 }],
+      [{ x: lead, y: -half }, { x: lead, y: half }], [{ x: lead, y: -half }, { x: tip, y: 0 }],
+      [{ x: lead, y: half }, { x: tip, y: 0 }], [{ x: tip, y: 0 }, { x: pin, y: 0 }],
+    ];
+    return Math.min(...edges.map(([P, Q]) => distanceToSegment(lx, ly, P, Q)));
+  }
+  return distanceToSegment(wx, wy, A, toPixel(part.b));
+}
+
 function findPartAt(wx, wy) {
   const tolerance = clamp(12 / state.view.k, 8, 24);
   let best = null;
   let bestDistance = tolerance;
   for (const part of state.parts) {
-    const A = toPixel(part.a);
-    const B = part.type === 'ground' ? { x: A.x, y: A.y + 24 } : toPixel(part.b);
-    const d = distanceToSegment(wx, wy, A, B);
+    const d = distanceToPart(part, wx, wy);
     if (d <= bestDistance) { best = part; bestDistance = d; }      // later parts win ties (drawn on top)
   }
   return best;
 }
 
-/* Is there already a part on exactly this span (or, for a ground, this point)? */
-function isOccupied(type, a, b, exceptId) {
+/* Is there already a part on exactly this span (or, for a ground, this point; for an op-amp, these pins)? */
+function isOccupied(type, a, b, exceptId, c) {
   return state.parts.some((p) => {
     if (p.id === exceptId) return false;
     if (type === 'ground') return p.type === 'ground' && samePoint(p.a, a);
-    return p.type !== 'ground' &&
+    if (type === 'opamp') return p.type === 'opamp' && samePoint(p.a, a) && samePoint(p.b, b) && samePoint(p.c, c);
+    return p.type !== 'ground' && p.type !== 'opamp' &&
       ((samePoint(p.a, a) && samePoint(p.b, b)) || (samePoint(p.a, b) && samePoint(p.b, a)));
   });
 }
@@ -2274,7 +2869,7 @@ function placeTwoTerminal(point) {
     return;
   }
 
-  const sameSpot = state.parts.find((p) => p.type !== 'ground' &&
+  const sameSpot = state.parts.find((p) => p.type !== 'ground' && p.type !== 'opamp' &&
     ((samePoint(p.a, a) && samePoint(p.b, b)) || (samePoint(p.a, b) && samePoint(p.b, a))));
   const replaceWire = type === 'ammeter' && sameSpot && sameSpot.type === 'wire';
   if (sameSpot && !replaceWire) {
@@ -2284,9 +2879,21 @@ function placeTwoTerminal(point) {
 
   pushHistory();
   if (replaceWire) state.parts = state.parts.filter((p) => p.id !== sameSpot.id);
-  addPart({ type, a, b, value: DEFAULT_VALUE[type] });
+  addPart({ type, a, b });
   state.start = type === 'wire' ? { x: b.x, y: b.y } : null;      // wires continue from their end
   setHint(type === 'wire' ? TOOL_HINTS.wire : `${TYPE_LABEL[type]} placed. Switch to Select and click it to edit it.`);
+  afterEdit();
+}
+
+function placeOpamp(point) {
+  const pins = opampPins(point, 0);
+  if (isOccupied('opamp', pins.a, pins.b, null, pins.c)) {
+    setHint('There is already an op-amp in that position.', true);
+    return;
+  }
+  pushHistory();
+  addPart({ type: 'opamp', ...pins });
+  setHint('Op-amp placed. Switch to Select to edit it; R rotates it and F swaps its inputs.');
   afterEdit();
 }
 
@@ -2303,6 +2910,7 @@ function placeGround(point) {
 /* --- pointer handling --- */
 let drag = null;
 let spaceDown = false;
+let lastSwitchPress = { id: null, time: 0 };         // for double-click on a switch (the browser's own dblclick is lost when the press re-renders the part)
 
 function onPointerDown(evt) {
   const s = screenPoint(evt);
@@ -2321,9 +2929,18 @@ function onPointerDown(evt) {
 
   if (state.tool === 'select') {
     const hit = findPartAt(w.x, w.y);
+    if (hit && hit.type === 'switch' && lastSwitchPress.id === hit.id && evt.timeStamp - lastSwitchPress.time < 450) {
+      lastSwitchPress = { id: null, time: 0 };              // second press on the same switch: toggle it
+      setSwitch(hit.id, !hit.closed);
+      return;
+    }
+    lastSwitchPress = hit && hit.type === 'switch' ? { id: hit.id, time: evt.timeStamp } : { id: null, time: 0 };
     if (hit) {
       selectPart(hit.id);
-      drag = { kind: 'part', id: hit.id, grid: g, a: { ...hit.a }, b: hit.b ? { ...hit.b } : null, moved: false, wasRunning: state.running };
+      drag = {
+        kind: 'part', id: hit.id, grid: g, moved: false, wasRunning: state.running,
+        origin: { a: { ...hit.a }, b: hit.b ? { ...hit.b } : null, c: hit.c ? { ...hit.c } : null },
+      };
       try { els.board.setPointerCapture(evt.pointerId); } catch (e) { /* ignore */ }
     } else {
       selectPart(null);
@@ -2334,6 +2951,8 @@ function onPointerDown(evt) {
     if (hit) deletePart(hit.id);
   } else if (state.tool === 'ground') {
     placeGround(g);
+  } else if (state.tool === 'opamp') {
+    placeOpamp(g);
   } else {
     placeTwoTerminal(g);
   }
@@ -2355,12 +2974,13 @@ function onPointerMove(evt) {
     const dx = g.x - drag.grid.x;
     const dy = g.y - drag.grid.y;
     if (part && (dx !== 0 || dy !== 0 || drag.moved)) {
-      const a = { x: drag.a.x + dx, y: drag.a.y + dy };
-      const b = drag.b ? { x: drag.b.x + dx, y: drag.b.y + dy } : null;
-      if (!isOccupied(part.type, a, b, part.id)) {            // never drop a part exactly on top of another
+      const shift = (p) => (p ? { x: p.x + dx, y: p.y + dy } : null);
+      const next = { a: shift(drag.origin.a), b: shift(drag.origin.b), c: shift(drag.origin.c) };
+      if (!isOccupied(part.type, next.a, next.b, part.id, next.c)) {       // never drop a part exactly on top of another
         if (!drag.moved) { pushHistory(); drag.moved = true; invalidate(); }
-        part.a = a;
-        part.b = b;
+        part.a = next.a;
+        part.b = next.b;
+        if (next.c) part.c = next.c;
         renderParts();
       }
     }
@@ -2385,6 +3005,11 @@ function onPointerUp(evt) {
   try { els.board.releasePointerCapture(evt.pointerId); } catch (e) { /* ignore */ }
   if (finished.kind === 'part' && finished.moved) { state.running = finished.wasRunning; afterEdit(); }
 }
+
+const TOOL_KEYS = {
+  1: 'select', 2: 'vsource', 3: 'isource', 4: 'resistor', 5: 'wire', 6: 'ground', 7: 'voltmeter', 8: 'ammeter', 9: 'delete',
+  s: 'switch', l: 'lamp', d: 'diode', u: 'opamp',
+};
 
 function onKeyDown(evt) {
   const tag = evt.target.tagName;
@@ -2415,9 +3040,12 @@ function onKeyDown(evt) {
   }
   if (key === 'r' && state.selectedId !== null) { rotatePart(state.selectedId); return; }
   if (key === 'f' && state.selectedId !== null) { flipPart(state.selectedId); return; }
-
-  const tools = ['select', 'vsource', 'isource', 'resistor', 'wire', 'ground', 'voltmeter', 'ammeter', 'delete'];
-  if (/^[1-9]$/.test(evt.key)) setTool(tools[Number(evt.key) - 1]);
+  if (key === 't' && state.selectedId !== null) {
+    const part = getPart(state.selectedId);
+    if (part && part.type === 'switch') setSwitch(part.id, !part.closed);
+    return;
+  }
+  if (key in TOOL_KEYS) setTool(TOOL_KEYS[key]);
 }
 
 /* --- save / open --- */
@@ -2454,12 +3082,14 @@ async function openCircuitFile(file) {
    7b. EXPORT
    Circuit diagram and calculation report as PNG or PDF.
    Everything is drawn on canvases with a white, print-friendly palette, and the
-   PDF file is written by a small built-in writer (no libraries).
+   PDF file is written by a small built-in writer (no libraries). Numbers use the
+   same display-unit settings as the screen.
    ========================================================== */
 const EXPORT_COLORS = {
   bg: '#ffffff', panel: '#ffffff', panel2: '#f3f5f8', text: '#1c2733', muted: '#647285', border: '#d5dbe3',
   accent: '#2459d6', wire: '#334155', resistor: '#2459d6', vsource: '#c76a00', isource: '#7c3aed',
-  meter: '#0f766e', ground: '#475569', flow: '#e11d48', run: '#12803f', danger: '#d12f2f',
+  meter: '#0f766e', ground: '#475569', switch: '#0891b2', lamp: '#a16207', lampGlow: '#fbbf24',
+  diode: '#4d7c0f', opamp: '#4f46e5', flow: '#e11d48', run: '#12803f', danger: '#d12f2f',
 };
 const FONT = {
   sans: 'system-ui, "Segoe UI", Roboto, Helvetica, Arial, "DejaVu Sans", sans-serif',
@@ -2493,10 +3123,30 @@ function drawText(ctx, text, x, y, { size = 13, weight = '600', color = '#000', 
   ctx.fillText(text, x, y);
 }
 
-/* --- the circuit drawing (mirrors the on-screen symbols) --- */
+/* --- the circuit drawing: the same shapes as the screen, painted on a canvas --- */
+function paintShapes(ctx, shapes, C, color) {
+  for (const s of shapes) {
+    if (s.t === 'line') {
+      ctx.lineWidth = s.cls === 'thick' ? 5 : 3;
+      strokeLine(ctx, s.x1, s.y1, s.x2, s.y2);
+    } else if (s.t === 'poly') {
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      s.pts.forEach(([x, y], i) => (i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
+      if (s.close) ctx.closePath();
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.arc(s.cx, s.cy, s.r, 0, Math.PI * 2);
+      if (s.fill === 'face') { ctx.fillStyle = C.bg; ctx.fill(); ctx.lineWidth = 3; ctx.stroke(); }
+      else if (s.fill === 'glow') { ctx.globalAlpha = s.opacity; ctx.fillStyle = C.lampGlow; ctx.fill(); ctx.globalAlpha = 1; }
+      else { ctx.fillStyle = color; ctx.fill(); }
+    }
+  }
+}
+
 function paintPart(ctx, part, C, branchByPart) {
-  const colors = { wire: C.wire, resistor: C.resistor, vsource: C.vsource, isource: C.isource, voltmeter: C.meter, ammeter: C.meter, ground: C.ground };
-  const color = colors[part.type];
+  const color = C[{ voltmeter: 'meter', ammeter: 'meter' }[part.type] || part.type];
   ctx.save();
   ctx.strokeStyle = color;
   ctx.fillStyle = color;
@@ -2509,60 +3159,18 @@ function paintPart(ctx, part, C, branchByPart) {
     const B = toPixel(part.b);
     strokeLine(ctx, A.x, A.y, B.x, B.y);
   } else if (part.type === 'ground') {
-    const P = toPixel(part.a);
-    strokeLine(ctx, P.x, P.y, P.x, P.y + 12);
-    strokeLine(ctx, P.x - 14, P.y + 12, P.x + 14, P.y + 12);
-    strokeLine(ctx, P.x - 9, P.y + 18, P.x + 9, P.y + 18);
-    strokeLine(ctx, P.x - 4, P.y + 24, P.x + 4, P.y + 24);
+    groundShapes(toPixel(part.a)).forEach((s) => strokeLine(ctx, s.x1, s.y1, s.x2, s.y2));
   } else {
     const geo = geometry(part);
-    const half = geo.len / 2;
-    const h = bodyHalf(part.type, geo.len);
     ctx.save();
     ctx.translate(geo.cx, geo.cy);
-    ctx.rotate(Math.atan2(geo.B.y - geo.A.y, geo.B.x - geo.A.x));
-    strokeLine(ctx, -half, 0, -h, 0);
-    strokeLine(ctx, h, 0, half, 0);
-    if (part.type === 'resistor') {
-      ctx.beginPath();
-      ctx.moveTo(-h, 0);
-      const steps = 6;
-      for (let i = 0; i < steps; i++) ctx.lineTo(-h + ((2 * h) * (i + 0.5)) / steps, i % 2 === 0 ? -9 : 9);
-      ctx.lineTo(h, 0);
-      ctx.stroke();
-    } else if (part.type === 'vsource') {
-      strokeLine(ctx, -5, -15, -5, 15);
-      ctx.lineWidth = 5;
-      strokeLine(ctx, 5, -8, 5, 8);
-    } else {
-      ctx.beginPath();
-      ctx.arc(0, 0, 15, 0, Math.PI * 2);
-      ctx.fillStyle = C.bg;
-      ctx.fill();
-      ctx.stroke();
-      if (part.type === 'isource') {
-        strokeLine(ctx, -9, 0, 9, 0);
-        ctx.beginPath();
-        ctx.moveTo(3, -5); ctx.lineTo(9, 0); ctx.lineTo(3, 5);
-        ctx.stroke();
-      }
-    }
+    ctx.rotate((geo.angle * Math.PI) / 180);
+    paintShapes(ctx, symbolShapes(part, geo, branchByPart.get(part.id)), C, color);
     ctx.restore();
-
-    if (part.type === 'voltmeter' || part.type === 'ammeter') {
-      drawText(ctx, part.type === 'voltmeter' ? 'V' : 'A', geo.cx, geo.cy, { size: 15, weight: '700', color, align: 'center' });
-    }
-    if (part.type === 'vsource' || part.type === 'voltmeter' || part.type === 'ammeter') {
-      const along = part.type === 'vsource' ? 14 : 24;
-      const side = part.type === 'vsource' ? 24 : 20;
-      const off = geo.horizontal ? { x: 0, y: side } : { x: -side, y: 0 };
-      drawText(ctx, '+', geo.cx - geo.ux * along + off.x, geo.cy - geo.uy * along + off.y, { size: 17, weight: '700', color, align: 'center' });
-      if (part.type === 'vsource') drawText(ctx, '\u2212', geo.cx + geo.ux * along + off.x, geo.cy + geo.uy * along + off.y, { size: 17, weight: '700', color, align: 'center' });
-    }
-    if (part.name) {
-      const label = partLabel(part, branchByPart);
-      if (geo.horizontal) drawText(ctx, label, geo.cx, geo.cy - 28, { size: 13, color: C.text, align: 'center' });
-      else drawText(ctx, label, geo.cx + 26, geo.cy, { size: 13, color: C.text, align: 'left' });
+    for (const t of symbolTexts(part, geo, true, branchByPart)) {
+      const style = t.cls === 'label' ? { size: 13, weight: '600', color: C.text }
+        : t.cls === 'letter' ? { size: 15, weight: '700', color } : { size: 17, weight: '700', color };
+      drawText(ctx, t.text, t.x, t.y, { ...style, align: t.anchor || 'middle' });
     }
   }
   ctx.restore();
@@ -2570,21 +3178,12 @@ function paintPart(ctx, part, C, branchByPart) {
 
 /* Draws the whole circuit (with results when there are any) on a new canvas */
 function drawCircuitCanvas(opts) {
-  const { parts, result = null, branchByPart = new Map(), wireFlows = new Map(), C = EXPORT_COLORS, scale = 2, junctions = false } = opts;
+  const { parts, result = null, branchByPart = new Map(), wireFlows = new Map(), C = EXPORT_COLORS, scale = 2 } = opts;
   const solved = !!(result && result.ok);
 
-  let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
-  for (const part of parts) {
-    for (const p of [part.a, part.b]) {
-      if (!p) continue;
-      const px = toPixel(p);
-      minX = Math.min(minX, px.x); maxX = Math.max(maxX, px.x);
-      minY = Math.min(minY, px.y); maxY = Math.max(maxY, px.y + (part.type === 'ground' ? 30 : 0));
-    }
-  }
-  if (!Number.isFinite(minX)) { minX = 0; minY = 0; maxX = 200; maxY = 60; }
+  let { minX, minY, maxX, maxY } = partsBounds(parts) || { minX: 0, minY: 0, maxX: 200, maxY: 60 };
   const pad = 100;
-  minX -= pad; minY -= pad; maxX += pad + 60; maxY += pad + (junctions ? 40 : 0);
+  minX -= pad; minY -= pad; maxX += pad + 60; maxY += pad;
   const w = maxX - minX;
   const h = maxY - minY;
   const s = Math.min(scale, 4096 / Math.max(w, h));
@@ -2609,7 +3208,7 @@ function drawCircuitCanvas(opts) {
   const dots = new Set();
   for (const part of parts) {
     if (part.type === 'ground') continue;
-    for (const p of [part.a, part.b]) {
+    for (const p of pinsOf(part)) {
       const key = pointKey(p);
       if (dots.has(key)) continue;
       dots.add(key);
@@ -2621,15 +3220,8 @@ function drawCircuitCanvas(opts) {
   if (solved) {
     for (const c of conduitsOf(parts, branchByPart, wireFlows, result.currentEpsilon)) {      // direction arrows
       if (c.len < 26) continue;
-      const mx = (c.P.x + c.Q.x) / 2;
-      const my = (c.P.y + c.Q.y) / 2;
-      const nx = -c.uy;
-      const ny = c.ux;
       ctx.beginPath();
-      ctx.moveTo(mx + c.ux * 7, my + c.uy * 7);
-      ctx.lineTo(mx - c.ux * 5 + nx * 6, my - c.uy * 5 + ny * 6);
-      ctx.lineTo(mx - c.ux * 2, my - c.uy * 2);
-      ctx.lineTo(mx - c.ux * 5 - nx * 6, my - c.uy * 5 - ny * 6);
+      arrowPoints(c).forEach(([x, y], i) => (i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)));
       ctx.closePath();
       ctx.fillStyle = C.flow;
       ctx.strokeStyle = C.bg;
@@ -2648,19 +3240,6 @@ function drawCircuitCanvas(opts) {
       ctx.fillStyle = C.bg; ctx.fill();
       ctx.strokeStyle = C.accent; ctx.lineWidth = 1.5; ctx.stroke();
       drawText(ctx, text, P.x + 15, P.y - 20, { size: 12, weight: '650', color: C.accent });
-    }
-
-    if (junctions) {
-      for (const j of junctionsOf(result)) {
-        const P = toPixel(junctionAnchor(result.nodes[j.node], parts));
-        const lines = junctionLines(j);
-        ctx.font = `600 11px ${FONT.sans}`;
-        const width = Math.max(...lines.map((l) => ctx.measureText(l).width)) + 16;
-        roundRectPath(ctx, P.x + 10, P.y + 12, width, lines.length * 15 + 8, 6);
-        ctx.fillStyle = C.bg; ctx.fill();
-        ctx.strokeStyle = C.flow; ctx.lineWidth = 1.3; ctx.stroke();
-        lines.forEach((line, i) => drawText(ctx, line, P.x + 18, P.y + 24 + i * 15, { size: 11, weight: i === 0 ? '700' : '600', color: i === 0 ? C.flow : C.text }));
-      }
     }
   }
   return canvas;
@@ -2950,13 +3529,13 @@ function exportSnapshot() {
   return { parts, result, branchByPart, wireFlows };
 }
 
-function reportBlocks(snap, junctionsOn) {
+function reportBlocks(snap) {
   const blocks = [
     { t: 'title', text: 'DC Circuit Simulation Report', sub: `Generated ${new Date().toLocaleString()}  ·  ${snap.parts.length} parts` },
     { t: 'diagram' },
     ...resultBlocks(snap.result),
   ];
-  if (snap.result.ok) blocks.push(...analysisBlocks(analyzeCircuit(snap.result), snap.result, { junctions: junctionsOn, forReport: true }));
+  if (snap.result.ok) blocks.push(...analysisBlocks(analyzeCircuit(snap.result), snap.result));
   return blocks;
 }
 
@@ -2988,8 +3567,7 @@ async function makeExport(kind) {
   if (state.parts.length === 0) throw new Error('the grid is empty, so there is nothing to export.');
   const C = EXPORT_COLORS;
   const snap = exportSnapshot();
-  const junctionsOn = state.options.junctions && snap.result.ok;
-  const diagram = drawCircuitCanvas({ ...snap, C, scale: 2, junctions: junctionsOn });
+  const diagram = drawCircuitCanvas({ ...snap, C, scale: 2 });
 
   if (kind === 'diagram-png') {
     return { filename: 'dc-circuit-diagram.png', mime: 'image/png', bytes: canvasBytes(diagram, 'image/png') };
@@ -3000,7 +3578,7 @@ async function makeExport(kind) {
     return { filename: 'dc-circuit-diagram.pdf', mime: 'application/pdf', bytes: buildPdf([{ width: page.width, height: page.height, jpeg }]) };
   }
 
-  const blocks = reportBlocks(snap, junctionsOn);
+  const blocks = reportBlocks(snap);
   if (kind === 'report-png') {
     const o = { width: PAGE_W, pageHeight: null, C, diagram };
     const layout = layoutReport(blocks, o);
@@ -3047,14 +3625,16 @@ function setExportMenu(open) {
 
 /* ==========================================================
    8. START-UP
+   The workspace always opens EMPTY: nothing is loaded from storage and no circuit is
+   added. Only the theme and the display-unit choices are remembered.
    ========================================================== */
 function init() {
   els = {
     board: $('board'), world: $('world'), gridBg: $('grid-bg'), gridPattern: $('grid-pattern'), gridDot: $('grid-dot'),
-    hint: $('hint'), props: $('props'), results: $('results'), toast: $('toast'),
+    hint: $('hint'), props: $('props'), results: $('results'), toast: $('toast'), empty: $('empty-state'),
     undoBtn: $('undo-btn'), redoBtn: $('redo-btn'), stopBtn: $('stop-btn'), themeSelect: $('theme-select'),
     analysis: $('analysis'), exportBtn: $('export-btn'), exportMenu: $('export-menu'),
-    testsBtn: $('tests-btn'), testsMenu: $('tests-menu'), fileInput: $('file-input'),
+    testsBtn: $('tests-btn'), testsMenu: $('tests-menu'), fileInput: $('file-input'), unitGrid: $('unit-grid'),
   };
   layers = { parts: $('layer-parts'), anim: $('layer-anim'), badges: $('layer-badges'), overlay: $('layer-overlay') };
 
@@ -3078,6 +3658,7 @@ function init() {
     els.fileInput.value = '';
     openCircuitFile(file);
   });
+  els.themeSelect.innerHTML = THEMES.map((t) => `<option value="${t.id}">${t.label}</option>`).join('');
   els.themeSelect.addEventListener('change', () => applyTheme(els.themeSelect.value));
 
   /* export menu */
@@ -3089,8 +3670,7 @@ function init() {
     exportAs(item.dataset.export);
   });
 
-  /* test circuits menu (top-right) */
-  buildTestsMenu();
+  /* test circuits menu (top-right): the only way a circuit appears without being built by hand */
   els.testsBtn.addEventListener('click', (e) => { e.stopPropagation(); setExportMenu(false); setTestsMenu(els.testsMenu.hidden); });
   els.testsMenu.addEventListener('click', (e) => {
     const item = e.target.closest('.menu-item');
@@ -3106,21 +3686,10 @@ function init() {
 
   /* options tab */
   $('opt-auto').addEventListener('change', (e) => { state.options.autoSolve = e.target.checked; });
-  $('opt-junctions').addEventListener('change', (e) => {
-    state.options.junctions = e.target.checked;
-    renderBadges();
-    renderAnalysis();
-  });
   $('opt-labels').addEventListener('change', (e) => { state.options.nodeLabels = e.target.checked; renderBadges(); });
   $('opt-grid').addEventListener('change', (e) => { state.options.grid = e.target.checked; els.gridBg.style.display = e.target.checked ? '' : 'none'; });
   $('opt-fit').addEventListener('click', fitView);
   $('opt-reset-view').addEventListener('click', () => { const { w, h } = boardSize(); state.view = { tx: w / 2, ty: h / 2, k: 1 }; applyView(); });
-  $('opt-example').addEventListener('click', () => {
-    pushHistory();
-    replaceCircuit(START_CIRCUIT.map(specFromArray));
-    fitView();
-    setHint('Example circuit restored.');
-  });
 
   /* zoom buttons */
   const zoomCentre = (factor) => { const { w, h } = boardSize(); zoomAt(w / 2, h / 2, factor); };
@@ -3131,15 +3700,21 @@ function init() {
   /* properties panel (events are delegated because the panel is rebuilt) */
   els.props.addEventListener('change', (e) => {
     if (e.target.id === 'prop-name') commitName(e.target.value);
-    if (e.target.id === 'prop-value') commitValue(e.target.value);
+    else if (e.target.classList.contains('prop-number')) commitProp(e.target.dataset.key, e.target.value);
   });
   els.props.addEventListener('input', () => setPropError(''));
   els.props.addEventListener('click', (e) => {
     const action = e.target.closest('[data-action]');
     if (!action || state.selectedId === null) return;
-    if (action.dataset.action === 'rotate') rotatePart(state.selectedId);
-    if (action.dataset.action === 'flip') flipPart(state.selectedId);
-    if (action.dataset.action === 'delete') deletePart(state.selectedId);
+    const id = state.selectedId;
+    switch (action.dataset.action) {
+      case 'rotate': rotatePart(id); break;
+      case 'flip': flipPart(id); break;
+      case 'delete': deletePart(id); break;
+      case 'switch-open': setSwitch(id, false); break;
+      case 'switch-close': setSwitch(id, true); break;
+      default: break;
+    }
   });
 
   /* board */
@@ -3169,11 +3744,12 @@ function init() {
   document.addEventListener('keyup', (e) => { if (e.key === ' ') spaceDown = false; });
   window.addEventListener('resize', applyView);
 
-  /* theme: saved choice, otherwise the system setting */
+  /* remembered choices: theme (otherwise the system setting) and display units */
+  loadUnitPrefs();
+  buildUnitSettings();
   applyTheme(initialTheme());
 
-  /* starting circuit: 12 V source and two 1 kΩ resistors in series */
-  START_CIRCUIT.map(specFromArray).forEach(addPart);
+  /* empty workspace */
   fitView();
   showTab('props');
   setTool('select');
@@ -3190,9 +3766,10 @@ if (typeof document !== 'undefined') init();
 /* lets the solver and helpers be tested from Node without a browser */
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
-    solveCircuit, computeWireFlows, solveLinearSystem, parseValue, formatSI, formatPlain,
-    parseCircuitFile, TEST_CIRCUITS, START_CIRCUIT, specFromArray,
-    junctionsOf, kclOf, kvlOf, powerOf, viSpecsOf, stepsOf, analyzeCircuit, matrixLines, fmtNum, buildPdf, THEMES,
-    analysisBlocks, resultBlocks, blocksToHtml, niceCeil,
+    solveCircuit, computeWireFlows, solveLinearSystem, parseValue, formatSI, formatPlain, formatEdit, tokenText, setUnitPref, unitPrefs,
+    parseCircuitFile, serializeCircuit, state, addPart, TEST_CIRCUITS, specFromArray, opampPins, validOpampPins,
+    kclOf, kvlOf, powerOf, viSpecsOf, stepsOf, analyzeCircuit, matrixLines, fmtNum, buildPdf, THEMES,
+    analysisBlocks, resultBlocks, blocksToHtml, niceCeil, viModel, geometry, symbolShapes, symbolTexts, conduitsOf, propError, defaultProps,
+    PROPS, UNIT_CHOICES, ELEMENT_TYPES, ALL_TYPES,
   };
 }
