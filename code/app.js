@@ -1303,7 +1303,7 @@ const state = {
   testInfo: null,                  // shown in the Results tab while a test circuit is untouched
   view: { tx: 0, ty: 0, k: 1 },    // camera: screen = world * k + (tx, ty)
   running: false,                  // true while the simulation (and its animation) is running
-  options: { autoSolve: false, nodeLabels: true, grid: true },
+  options: { autoSolve: false, nodeLabels: true, showVI: false, grid: true },
   undo: [],
   redo: [],
 };
@@ -1516,6 +1516,8 @@ function screenPoint(evt) {
 }
 const screenToWorld = (s) => ({ x: (s.x - state.view.tx) / state.view.k, y: (s.y - state.view.ty) / state.view.k });
 const worldToGrid = (w) => ({ x: Math.round(w.x / GRID), y: Math.round(w.y / GRID) });
+
+function zoomCentre(factor) { const { w, h } = boardSize(); zoomAt(w / 2, h / 2, factor); }
 
 function zoomAt(sx, sy, factor) {
   const v = state.view;
@@ -1916,16 +1918,47 @@ function renderBadges() {
   const layer = layers.badges;
   layer.replaceChildren();
   const r = state.result;
-  if (!r || !r.ok || !state.options.nodeLabels) return;
+  if (!r || !r.ok) return;
 
-  for (const node of r.nodes) {
-    if (node.id === 0 || node.points.length === 0 || node.voltage === null) continue;
-    const P = toPixel(node.points[0]);
-    const text = `${node.name} = ${formatSI(node.voltage, 'V')}`;
-    const width = text.length * 6.8 + 12;
-    // below and to the right of the point, so it stays clear of the part labels that sit above horizontal parts
-    svgEl('rect', { x: P.x + 8, y: P.y + 10, width, height: 20, rx: 6, class: 'badge-bg' }, layer);
-    const t = svgEl('text', { x: P.x + 14, y: P.y + 20, class: 'badge-text', 'text-anchor': 'start' }, layer);
+  if (state.options.nodeLabels) {
+    for (const node of r.nodes) {
+      if (node.id === 0 || node.points.length === 0 || node.voltage === null) continue;
+      const P = toPixel(node.points[0]);
+      const text = `${node.name} = ${formatSI(node.voltage, 'V')}`;
+      const width = text.length * 6.8 + 12;
+      // below and to the right of the point, so it stays clear of the part labels that sit above horizontal parts
+      svgEl('rect', { x: P.x + 8, y: P.y + 10, width, height: 20, rx: 6, class: 'badge-bg' }, layer);
+      const t = svgEl('text', { x: P.x + 14, y: P.y + 20, class: 'badge-text', 'text-anchor': 'start' }, layer);
+      t.textContent = text;
+    }
+  }
+  if (state.options.showVI) renderViLabels(layer);
+}
+
+/* "Live V/I labels": the voltage across and the current through each part, drawn beside it on the side
+   opposite to its name (below a horizontal part, left of a vertical one). Values come from the last
+   successful simulation, so they are replaced whenever the circuit is solved again. */
+function renderViLabels(layer) {
+  for (const part of state.parts) {
+    if (part.type === 'wire' || part.type === 'ground') continue;
+    const br = state.branchByPart.get(part.id);
+    if (!br) continue;
+    const bits = [];
+    if (Number.isFinite(br.voltage)) bits.push(`V = ${formatSI(br.voltage, 'V')}`);
+    if (Number.isFinite(br.current)) bits.push(`I = ${formatSI(br.current, 'A')}`);
+    if (bits.length === 0) continue;
+    const text = bits.join(' · ');
+    const geo = geometry(part);
+    let x, y, anchor;
+    if (part.type === 'opamp') {
+      const at = localToWorld(geo, 76, OPAMP.half + 26);
+      x = at.x; y = at.y; anchor = 'middle';
+    } else if (geo.horizontal) { x = geo.cx; y = geo.cy + 48; anchor = 'middle'; }
+    else { x = geo.cx - 42; y = geo.cy; anchor = 'end'; }
+    const width = text.length * 6.1 + 12;
+    const left = anchor === 'middle' ? x - width / 2 : x - width + 6;
+    svgEl('rect', { x: left, y: y - 10, width, height: 20, rx: 6, class: 'vi-bg' }, layer);
+    const t = svgEl('text', { x: left + 6, y: y + 0.5, class: 'vi-text', 'text-anchor': 'start' }, layer);
     t.textContent = text;
   }
 }
@@ -1982,7 +2015,7 @@ const TOOL_HINTS = {
   switch: 'Switch: click one end, then the other end. New switches are closed; double-click one (or press T) to open it.',
   lamp: 'Lamp: click one end, then the other end. Its brightness follows the power it dissipates.',
   diode: 'Diode: click the anode (the flat side of the triangle points away from it), then the cathode.',
-  opamp: 'Op-amp: click once. The − input is the upper pin, the + input the lower pin, the output points right. R rotates, F swaps the inputs.',
+  opamp: 'Op-amp: click once. The − input is the upper pin, the + input the lower pin, the output points right. Shift+R rotates, F swaps the inputs.',
   wire: 'Wire: click the start, then each corner. Click the same point twice or press Esc to finish.',
   ground: 'Ground: click a grid point to place the 0 V reference.',
   voltmeter: 'Voltmeter: click the + point, then the − point. It measures the voltage between them.',
@@ -2079,7 +2112,7 @@ function renderProps() {
   html += '<p class="form-error" id="prop-error" role="alert"></p>';
 
   html += '<div class="button-row">';
-  if (part.type !== 'ground') html += '<button class="btn" data-action="rotate" title="Rotate 90° (R)">Rotate</button>';
+  if (part.type !== 'ground') html += '<button class="btn" data-action="rotate" title="Rotate 90° (Shift+R)">Rotate</button>';
   if (part.type in FLIP_LABEL) html += `<button class="btn" data-action="flip" title="F">${FLIP_LABEL[part.type]}</button>`;
   html += '<button class="btn danger" data-action="delete" title="Delete">Delete</button></div>';
 
@@ -2129,9 +2162,11 @@ function commitProp(key, text) {
 function setSwitch(id, closed) {
   const part = getPart(id);
   if (!part || part.type !== 'switch' || part.closed === closed) return;
+  const wasRunning = state.running;
   pushHistory();
   part.closed = closed;
   afterEdit();
+  if (wasRunning && !state.options.autoSolve) runSolver(false);     // a running circuit is solved again, so the values beside the parts stay current
 }
 
 /* --- result descriptions --- */
@@ -2730,6 +2765,19 @@ function runSolver(manual) {
   if (manual) showTab('results');
 }
 
+/* The pill at the top of the workspace: which tool is active and how to leave it */
+function renderToolBadge() {
+  const badge = document.getElementById('tool-badge');
+  if (!badge) return;
+  const names = { select: 'Select', delete: 'Delete' };
+  const name = names[state.tool] || TYPE_LABEL[state.tool] || state.tool;
+  const key = Object.keys(TOOL_KEYS).find((k) => TOOL_KEYS[k] === state.tool && /^[a-z]$/.test(k));
+  badge.dataset.tool = state.tool;
+  badge.innerHTML = state.tool === 'select'
+    ? '<strong>Select</strong><span>press a key (R V I W G S L D O A M) to place a part</span>'
+    : `<strong>${name}${key ? ` <kbd>${key.toUpperCase()}</kbd>` : ''}</strong><span>${state.tool === 'delete' ? 'click a part to delete it' : 'click the grid to place'} · Esc to cancel</span>`;
+}
+
 function setTool(tool) {
   state.tool = tool;
   state.start = null;
@@ -2737,6 +2785,7 @@ function setTool(tool) {
   els.board.dataset.tool = tool;
   document.querySelectorAll('.tool').forEach((b) => b.classList.toggle('active', b.dataset.tool === tool));
   setHint(tool === 'select' && state.parts.length === 0 ? EMPTY_HINT : TOOL_HINTS[tool]);
+  renderToolBadge();
   renderParts();
   renderOverlay();
 }
@@ -2893,7 +2942,7 @@ function placeOpamp(point) {
   }
   pushHistory();
   addPart({ type: 'opamp', ...pins });
-  setHint('Op-amp placed. Switch to Select to edit it; R rotates it and F swaps its inputs.');
+  setHint('Op-amp placed. Switch to Select to edit it; Shift+R rotates it and F swaps its inputs.');
   afterEdit();
 }
 
@@ -2919,6 +2968,7 @@ function onPointerDown(evt) {
   els.board.focus({ preventScroll: true });
 
   const startPan = () => {
+    if (spaceDown) spaceUsedToPan = true;
     drag = { kind: 'pan', sx: s.x, sy: s.y, tx: state.view.tx, ty: state.view.ty };
     els.board.classList.add('panning');
     try { els.board.setPointerCapture(evt.pointerId); } catch (e) { /* not supported: ignore */ }
@@ -3007,45 +3057,77 @@ function onPointerUp(evt) {
 }
 
 const TOOL_KEYS = {
-  1: 'select', 2: 'vsource', 3: 'isource', 4: 'resistor', 5: 'wire', 6: 'ground', 7: 'voltmeter', 8: 'ammeter', 9: 'delete',
-  s: 'switch', l: 'lamp', d: 'diode', u: 'opamp',
+  1: 'select', 2: 'vsource', 3: 'isource', 4: 'resistor', 5: 'wire', 6: 'ground', 7: 'voltmeter', 8: 'ammeter', 9: 'delete',   // number keys: unchanged
+  r: 'resistor', v: 'vsource', i: 'isource', w: 'wire', g: 'ground', s: 'switch', l: 'lamp', d: 'diode', o: 'opamp', a: 'ammeter', m: 'voltmeter',
+  u: 'opamp',                                       // the earlier key for the op-amp still works
 };
 
+/* Keyboard shortcuts. They work anywhere on the page except while typing in a field, so typing a
+   value such as "4.7k" never starts a tool. Ctrl+Z / Ctrl+Y are also left alone inside fields so the
+   field's own undo keeps working. Ctrl+S and Ctrl+O always belong to the app (not the browser). */
+let spacePressed = false;                 // Space is down and was accepted (it either pans, or toggles Run on release)
+let spaceUsedToPan = false;
+
+function isTypingTarget(el) {
+  if (!el || !el.tagName) return false;
+  return ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName) || el.isContentEditable;
+}
+
+function toggleSimulation() {
+  if (state.running) stopSimulation(); else runSolver(true);
+}
+
 function onKeyDown(evt) {
-  const tag = evt.target.tagName;
-  const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  const typing = isTypingTarget(evt.target);
+  const mod = evt.ctrlKey || evt.metaKey;
+  const key = evt.key.toLowerCase();
 
   if (evt.key === 'Escape') {
     if (!els.testsMenu.hidden) setTestsMenu(false);
     else if (!els.exportMenu.hidden) setExportMenu(false);
-    else if (state.start) { state.start = null; setHint(TOOL_HINTS[state.tool]); renderOverlay(); }
-    else if (state.tool !== 'select') setTool('select');
+    else if (state.tool !== 'select') setTool('select');           // cancels a half-placed part too
     else selectPart(null);
     if (typing) evt.target.blur();
     return;
   }
+
+  if (mod && !evt.altKey && key === 's') { evt.preventDefault(); saveCircuit(); return; }
+  if (mod && !evt.altKey && key === 'o') { evt.preventDefault(); els.fileInput.click(); return; }
   if (typing) return;
 
-  const mod = evt.ctrlKey || evt.metaKey;
-  const key = evt.key.toLowerCase();
   if (mod && key === 'z') { evt.preventDefault(); if (evt.shiftKey) redo(); else undo(); return; }
   if (mod && key === 'y') { evt.preventDefault(); redo(); return; }
   if (mod && evt.key === 'Enter') { evt.preventDefault(); runSolver(true); return; }
   if (mod || evt.altKey) return;
 
-  if (evt.key === ' ') { spaceDown = true; evt.preventDefault(); return; }
+  if (evt.key === ' ') {
+    evt.preventDefault();
+    if (!evt.repeat) { spacePressed = true; spaceUsedToPan = false; }
+    spaceDown = true;                                              // Space + drag still pans
+    return;
+  }
   if (evt.key === 'Delete' || evt.key === 'Backspace') {
     if (state.selectedId !== null) { evt.preventDefault(); deletePart(state.selectedId); }
     return;
   }
-  if (key === 'r' && state.selectedId !== null) { rotatePart(state.selectedId); return; }
+  if (evt.key === '+' || evt.key === '=' || evt.code === 'NumpadAdd') { evt.preventDefault(); zoomCentre(1.25); return; }
+  if (evt.key === '-' || evt.key === '_' || evt.code === 'NumpadSubtract') { evt.preventDefault(); zoomCentre(0.8); return; }
+
+  if (key === 'r' && evt.shiftKey) { if (state.selectedId !== null) rotatePart(state.selectedId); return; }      // R alone is the resistor tool
   if (key === 'f' && state.selectedId !== null) { flipPart(state.selectedId); return; }
   if (key === 't' && state.selectedId !== null) {
     const part = getPart(state.selectedId);
     if (part && part.type === 'switch') setSwitch(part.id, !part.closed);
     return;
   }
-  if (key in TOOL_KEYS) setTool(TOOL_KEYS[key]);
+  if (key in TOOL_KEYS && !evt.repeat) setTool(TOOL_KEYS[key]);
+}
+
+function onKeyUp(evt) {
+  if (evt.key !== ' ') return;
+  spaceDown = false;
+  if (spacePressed && !spaceUsedToPan && !isTypingTarget(evt.target)) { evt.preventDefault(); toggleSimulation(); }
+  spacePressed = false;
 }
 
 /* --- save / open --- */
@@ -3539,58 +3621,124 @@ function reportBlocks(snap) {
   return blocks;
 }
 
-/* a diagram on a single A4 page, landscape or portrait to suit its shape */
-function diagramPage(diagram, C) {
-  const landscape = diagram.width >= diagram.height;
-  const w = landscape ? PAGE_H : PAGE_W;
-  const h = landscape ? PAGE_W : PAGE_H;
+/* Circuit + Results export: the diagram and a results table on ONE portrait A4 page.
+   Only values that the solver actually produced are written; a missing value is shown as "—". */
+function quickResultsPage(snap, diagram, C) {
+  const W = PAGE_W, H = PAGE_H, M = 80;
+  const r = snap.result;
   const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
+  canvas.width = W;
+  canvas.height = H;
   const ctx = canvas.getContext('2d');
   ctx.fillStyle = C.bg;
-  ctx.fillRect(0, 0, w, h);
-  drawText(ctx, 'Circuit diagram', 80, 90, { size: 42, weight: '700', color: C.text });
-  drawText(ctx, `Generated ${new Date().toLocaleString()}`, 80, 138, { size: 20, weight: '400', color: C.muted });
+  ctx.fillRect(0, 0, W, H);
+
+  const num = (v, unit) => (typeof v === 'number' && Number.isFinite(v) ? formatSI(v, unit) : '—');
+  drawText(ctx, 'Circuit Results', M, 90, { size: 42, weight: '700', color: C.text });
+  drawText(ctx, `Generated ${new Date().toLocaleString()}  ·  ${snap.parts.length} parts`, M, 138, { size: 20, weight: '400', color: C.muted });
   ctx.fillStyle = C.accent;
-  ctx.fillRect(80, 168, w - 160, 4);
-  const availW = w - 160;
-  const availH = h - 168 - 80 - 40;
+  ctx.fillRect(M, 168, W - 2 * M, 4);
+
+  /* main simulation information */
+  const sources = r.branches.filter((b) => b.type === 'vsource' || b.type === 'isource');
+  const info = [];
+  sources.slice(0, 4).forEach((b) => {
+    info.push(b.type === 'vsource' ? [`Source voltage (${b.name})`, num(b.value, 'V')] : [`Source current (${b.name})`, num(b.value, 'A')]);
+  });
+  if (sources.length > 4) info.push(['More sources', `+${sources.length - 4} not listed`]);
+  if (r.sourceCurrent !== null && r.sourceCurrent !== undefined) info.push(['Total circuit current', num(r.sourceCurrent, 'A')]);
+  info.push(['Total power supplied', num(r.powerSupplied, 'W')]);
+  info.push(['Total power absorbed', num(r.powerAbsorbed, 'W')]);
+
+  const infoRows = Math.ceil(info.length / 2);
+  const infoTop = 196;
+  const infoRowH = 40;
+  const colW = (W - 2 * M) / 2;
+  ctx.fillStyle = C.panel2;
+  ctx.fillRect(M, infoTop, W - 2 * M, infoRows * infoRowH + 16);
+  ctx.strokeStyle = C.border; ctx.lineWidth = 2;
+  ctx.strokeRect(M, infoTop, W - 2 * M, infoRows * infoRowH + 16);
+  info.forEach(([label, value], i) => {
+    const x = M + 20 + (i % 2) * colW;
+    const y = infoTop + 8 + Math.floor(i / 2) * infoRowH + infoRowH / 2;
+    drawText(ctx, label, x, y, { size: 22, weight: '400', color: C.muted });
+    drawText(ctx, value, x + colW - 40, y, { size: 24, weight: '700', color: C.text, align: 'right' });
+  });
+  const top = infoTop + infoRows * infoRowH + 16 + 30;
+
+  /* table rows: every part that has a solved branch */
+  let rows = r.branches.map((b) => [b.name, TYPE_LABEL[b.type] || b.type, num(b.voltage, 'V'), num(b.current, 'A'), num(b.power, 'W')]);
+  const gap = 30, bottom = 80, minDiagram = 560;
+  let rowH = 40;
+  while (rowH > 14 && H - bottom - top - gap - (rows.length + 1) * rowH < minDiagram) rowH -= 2;
+  const maxRows = Math.max(3, Math.floor((H - bottom - top - gap - 300) / rowH) - 1);      // keep at least 300 px for the drawing
+  if (rows.length > maxRows) {
+    const hidden = rows.length - (maxRows - 1);
+    rows = rows.slice(0, maxRows - 1);
+    rows.push([`+ ${hidden} more parts not shown`, '', '', '', '']);
+  }
+  const tableH = (rows.length + 1) * rowH;
+  const maxTableTop = H - bottom - tableH;
+
+  /* diagram in the space above the table; the table follows right below it */
+  const availW = W - 2 * M;
+  const availH = maxTableTop - gap - top;
   const k = Math.min(availW / diagram.width, availH / diagram.height, 1.2);
-  const dw = Math.round(diagram.width * k);
-  const dh = Math.round(diagram.height * k);
-  ctx.drawImage(diagram, (w - dw) / 2, 168 + 40 + (availH - dh) / 2, dw, dh);
+  const dw = Math.round(diagram.width * k), dh = Math.round(diagram.height * k);
+  ctx.drawImage(diagram, (W - dw) / 2, top, dw, dh);
+  const tableTop = Math.min(maxTableTop, top + dh + gap);
+
+  /* table */
+  const widths = [0.2, 0.2, 0.2, 0.2, 0.2].map((f) => f * (W - 2 * M));
+  const heads = ['Component', 'Type', 'Voltage', 'Current', 'Power'];
+  const fs = Math.max(11, Math.round(rowH * 0.5));
+  ctx.lineWidth = 1.5;
+  const rowAt = (cells, y, head, shade) => {
+    if (head) { ctx.fillStyle = C.accent; ctx.fillRect(M, y, W - 2 * M, rowH); }
+    else if (shade) { ctx.fillStyle = C.panel2; ctx.fillRect(M, y, W - 2 * M, rowH); }
+    let x = M;
+    cells.forEach((cell, i) => {
+      const right = i >= 2;
+      drawText(ctx, cell, right ? x + widths[i] - 14 : x + 14, y + rowH / 2 + 1, {
+        size: fs, weight: head || i === 0 ? '700' : '400', color: head ? '#ffffff' : C.text, align: right ? 'right' : 'left',
+      });
+      x += widths[i];
+    });
+  };
+  rowAt(heads, tableTop, true, false);
+  rows.forEach((row, i) => rowAt(row, tableTop + (i + 1) * rowH, false, i % 2 === 1));
+  ctx.strokeStyle = C.border;
+  for (let i = 0; i <= rows.length + 1; i++) { ctx.beginPath(); ctx.moveTo(M, tableTop + i * rowH); ctx.lineTo(W - M, tableTop + i * rowH); ctx.stroke(); }
+  let x = M;
+  for (let i = 0; i <= 5; i++) { ctx.beginPath(); ctx.moveTo(x, tableTop); ctx.lineTo(x, tableTop + tableH); ctx.stroke(); x += widths[i] || 0; }
+  drawText(ctx, 'Voltage = V(a) − V(b); current flows through the part from a to b; power: + absorbed, − supplied.', M, H - 44, { size: 17, weight: '400', color: C.muted });
   return canvas;
 }
 
 async function makeExport(kind) {
   if (state.parts.length === 0) throw new Error('the grid is empty, so there is nothing to export.');
   const C = EXPORT_COLORS;
+  if (kind === 'results-pdf' && !(state.result && state.result.ok)) {
+    throw new Error('there are no simulation results yet. Run a successful simulation first (press Run), then try Circuit + Results again.');
+  }
   const snap = exportSnapshot();
   const diagram = drawCircuitCanvas({ ...snap, C, scale: 2 });
+
+  if (kind === 'results-pdf') {
+    const page = quickResultsPage(snap, diagram, C);
+    const jpeg = canvasBytes(page, 'image/jpeg', 0.93);
+    return { filename: 'dc-circuit-results.pdf', mime: 'application/pdf', bytes: buildPdf([{ width: page.width, height: page.height, jpeg }]) };
+  }
 
   if (kind === 'diagram-png') {
     return { filename: 'dc-circuit-diagram.png', mime: 'image/png', bytes: canvasBytes(diagram, 'image/png') };
   }
-  if (kind === 'diagram-pdf') {
-    const page = diagramPage(diagram, C);
-    const jpeg = canvasBytes(page, 'image/jpeg', 0.93);
-    return { filename: 'dc-circuit-diagram.pdf', mime: 'application/pdf', bytes: buildPdf([{ width: page.width, height: page.height, jpeg }]) };
-  }
-
   const blocks = reportBlocks(snap);
-  if (kind === 'report-png') {
-    const o = { width: PAGE_W, pageHeight: null, C, diagram };
-    const layout = layoutReport(blocks, o);
-    if (layout.height > 30000) throw new Error('the report is too long for one image. Use the PDF export instead.');
-    const [canvas] = paintPages(layout, o);
-    return { filename: 'dc-circuit-report.png', mime: 'image/png', bytes: canvasBytes(canvas, 'image/png') };
-  }
   if (kind === 'report-pdf') {
     const o = { width: PAGE_W, pageHeight: PAGE_H, C, diagram };
     const canvases = paintPages(layoutReport(blocks, o), o);
     const pages = canvases.map((c) => ({ width: c.width, height: c.height, jpeg: canvasBytes(c, 'image/jpeg', 0.92) }));
-    return { filename: 'dc-circuit-report.pdf', mime: 'application/pdf', bytes: buildPdf(pages) };
+    return { filename: 'dc-circuit-analysis-report.pdf', mime: 'application/pdf', bytes: buildPdf(pages) };
   }
   throw new Error(`unknown export type "${kind}".`);
 }
@@ -3662,6 +3810,36 @@ function init() {
   els.themeSelect.addEventListener('change', () => applyTheme(els.themeSelect.value));
 
   /* export menu */
+  /* component search: hides palette entries (and empty group headings) that do not match */
+  const search = $('palette-search');
+  const filterPalette = () => {
+    const q = search.value.trim().toLowerCase();
+    let heading = null, headingHasMatch = false, any = false;
+    const closeHeading = () => { if (heading) heading.hidden = q !== '' && !headingHasMatch; };
+    for (const el of $('palette').children) {
+      if (el.classList.contains('group-label')) {
+        closeHeading();
+        heading = el; headingHasMatch = false; el.hidden = false;
+      } else if (el.classList.contains('tool')) {
+        const name = el.querySelector('.name').textContent.toLowerCase();
+        const match = q === '' || name.includes(q) || el.dataset.tool.includes(q);
+        el.hidden = !match;
+        if (match) { headingHasMatch = true; any = true; }
+      }
+    }
+    closeHeading();
+    $('palette-empty').hidden = any;
+  };
+  search.addEventListener('input', filterPalette);
+  search.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {                                       // choose the first match
+      const first = [...document.querySelectorAll('#palette .tool')].find((b) => !b.hidden);
+      if (first) { setTool(first.dataset.tool); search.blur(); }
+    } else if (e.key === 'Escape' && search.value !== '') {
+      search.value = ''; filterPalette(); e.stopPropagation();
+    }
+  });
+
   els.exportBtn.addEventListener('click', (e) => { e.stopPropagation(); setTestsMenu(false); setExportMenu(els.exportMenu.hidden); });
   els.exportMenu.addEventListener('click', (e) => {
     const item = e.target.closest('[data-export]');
@@ -3687,12 +3865,12 @@ function init() {
   /* options tab */
   $('opt-auto').addEventListener('change', (e) => { state.options.autoSolve = e.target.checked; });
   $('opt-labels').addEventListener('change', (e) => { state.options.nodeLabels = e.target.checked; renderBadges(); });
+  $('opt-vi').addEventListener('change', (e) => { state.options.showVI = e.target.checked; renderBadges(); });
   $('opt-grid').addEventListener('change', (e) => { state.options.grid = e.target.checked; els.gridBg.style.display = e.target.checked ? '' : 'none'; });
   $('opt-fit').addEventListener('click', fitView);
   $('opt-reset-view').addEventListener('click', () => { const { w, h } = boardSize(); state.view = { tx: w / 2, ty: h / 2, k: 1 }; applyView(); });
 
   /* zoom buttons */
-  const zoomCentre = (factor) => { const { w, h } = boardSize(); zoomAt(w / 2, h / 2, factor); };
   $('zoom-in').addEventListener('click', () => zoomCentre(1.25));
   $('zoom-out').addEventListener('click', () => zoomCentre(0.8));
   $('zoom-fit').addEventListener('click', fitView);
@@ -3741,7 +3919,7 @@ function init() {
     zoomAt(s.x, s.y, Math.exp(-delta * 0.0015));
   }, { passive: false });
   document.addEventListener('keydown', onKeyDown);
-  document.addEventListener('keyup', (e) => { if (e.key === ' ') spaceDown = false; });
+  document.addEventListener('keyup', onKeyUp);
   window.addEventListener('resize', applyView);
 
   /* remembered choices: theme (otherwise the system setting) and display units */
