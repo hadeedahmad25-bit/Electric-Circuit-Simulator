@@ -1,102 +1,94 @@
 # DC Circuit Simulator
 
-A browser-based DC circuit simulator built with plain HTML, CSS and JavaScript. It lets you draw a DC circuit on a grid, solve it, and inspect node voltages, branch currents, component power and circuit checks.
+A browser-based **DC** circuit simulator in plain HTML, CSS and JavaScript. Build a circuit on a grid, press Run, and inspect node voltages, branch currents, power, Kirchhoff checks and V-I graphs. There is no build step and no AC, capacitor or inductor support.
 
-## Run the simulator
+## Run it
 
-1. Open the `code` folder.
-2. Open `index.html` in a modern browser.
-3. The workspace starts empty. Choose a circuit from **Test circuits** if you want an example.
+Open `code/index.html` in a modern browser. The workspace is **always empty at start-up**; the ten test circuits are loaded only from the **Test circuits** menu (top right).
 
-No build step is required.
+## Components
 
-## Components and models
-
-| Component | Model used |
+| Component | Model used by the solver |
 |---|---|
-| DC voltage source | Ideal voltage source; terminal `a` is positive. |
-| DC current source | Ideal current source; arrow is from `a` to `b`. |
-| Resistor | Ohm's law, `V = IR`; resistance must be greater than zero. |
-| Lamp | Fixed resistance. Rated power controls the brightness indication and overload warning; filament heating is not simulated. |
-| Switch | Ideal short when closed; open circuit when open. It can be toggled while working with the circuit. |
-| Diode | Constant-voltage-drop model. When conducting, its voltage is `Vf`; when blocking, current is zero. Reverse breakdown and series resistance are not modelled. |
-| Op-amp | Ideal DC model with zero input current and output limits. The output saturates at the selected limits. Output current is not limited, and supply pins are not represented. |
-| Voltmeter / ammeter | Ideal meters: infinite input resistance / zero series resistance. |
-| Wire / ground | Ideal connection; ground is the 0 V reference. All ground symbols represent the same node. |
+| DC voltage source | Ideal, `a` = + terminal |
+| DC current source | Ideal, arrow from `a` to `b` |
+| Resistor | Ohm's law (value must be > 0; use a wire for 0 Ω) |
+| Switch | Ideal. Closed = 0 V short (like an ammeter), open = no connection. Double-click it or press `T` to toggle |
+| Lamp | A fixed resistor. The rated power only sets the brightness (P / rating) and an overload warning; the resistance does not change with temperature |
+| Diode | Constant-voltage-drop model: conducting = fixed drop Vf (default 0.7 V, current ≥ 0), blocking = no current while V ≤ Vf. No series resistance, no breakdown |
+| Op-amp | Ideal: infinite gain, zero input current, V(+) = V(−) while linear. The output is clamped to the editable limits (default ±12 V) and then behaves as a fixed voltage. Output current is not limited and the supply pins are not drawn |
+| Voltmeter / Ammeter | Ideal (infinite / zero resistance) |
+| Wire, Ground | Ideal connection, 0 V reference (all grounds are the same node) |
 
-**Important limitations:** This is a DC operating-point simulator, not a transient simulator. Lamp temperature, realistic diode curves, op-amp bandwidth, slew rate, supply current limits and non-ideal meter effects are not modelled. Positive-feedback op-amp circuits such as latches and Schmitt triggers are not supported.
+Sign conventions: voltage = V(a) − V(b); current flows through a part from a to b; power = V·I (positive = absorbed, negative = supplied). Op-amp pins: `a` = +, `b` = −, `c` = output.
 
-## Solver overview
+## Features
 
-The solver uses **Modified Nodal Analysis (MNA)**. It first combines connected wire points into electrical nodes and selects ground as 0 V. It then builds a matrix equation `A x = z`.
+- Place, move, rotate, flip, delete, undo/redo, edit names and values in the Properties tab.
+- Solver: Modified Nodal Analysis with LU decomposition. Diode and op-amp states are found by iterating until every device is consistent.
+- Results, per-part table, KCL and KVL verification, power analysis, V-I graphs and a step-by-step nodal analysis.
+- Current-flow animation (Run / Stop).
+- Save / open circuit files (JSON; older files are still accepted).
+- Export menu, exactly three options:
+  1. **Circuit Diagram**: a PNG of the circuit diagram only.
+  2. **Circuit + Results**: a PDF with the diagram and a results table (component, type, voltage, current, power) plus source voltage(s), total circuit current (only with a single source) and total power, on one portrait A4 page. Only solved values are written. It is refused with a message until a simulation has run successfully, and for very large circuits the table is shrunk and finally cut off with a "+ N more parts not shown" row.
+  3. **Complete Analysis Report**: a multi-page A4 PDF with the diagram, the results and all available analysis (power analysis, KCL/KVL checks, V-I graphs, nodal analysis steps).
+  The PDFs are images, so their text cannot be selected. Save / Open (circuit files) are separate and unchanged.
+- **Live V/I labels**: Options → "Show voltage and current beside components" (off by default) writes `V = … · I = …` beside every part, below horizontal parts and left of vertical ones. The values come from the last successful simulation: they follow the display units, disappear when an edit invalidates the results, and update when a switch is toggled while the circuit is running (the circuit is solved again automatically).
+- **Component search**: the box above the palette filters components by name as you type (Enter picks the first match, Esc clears it). Typing there never triggers tool shortcuts.
+- **Display units**: Options → Display units. Auto, or a fixed prefix for voltage (V/mV/µV), current (A/mA/µA), resistance (Ω/kΩ/MΩ) and power (W/mW/µW). It affects only how numbers are shown (results, labels, graphs, exports); the solver always works in base units.
+- Three themes: Graphite, Light, Midnight.
 
-The unknown vector contains:
-- the voltage of each non-ground node; and
-- the current through each voltage-defined branch, such as an ideal voltage source, closed switch, ammeter, conducting diode or op-amp output.
+## Keyboard shortcuts
 
-Resistors and lamps are represented by conductance (`1/R`) in the node equations. Current sources contribute known current values. The matrix is solved using LU decomposition with pivoting. Diode and op-amp states are updated and the system is solved again until their operating states are consistent or the solver reports that it cannot find a valid unique solution.
+Shortcuts work anywhere on the page except while you are typing in a field (value boxes, dropdowns), so typing "4.7k" never starts a tool. The active tool is highlighted in the palette and shown in a pill at the top of the workspace ("Resistor R · click the grid to place · Esc to cancel").
 
-See `SOLVER_GUIDE.md` for a beginner-friendly explanation.
+| Key | Action |
+|---|---|
+| `R` `V` `I` `W` `G` | Resistor, DC voltage source, DC current source, Wire, Ground |
+| `S` `L` `D` `O` | Switch, Lamp, Diode, Op-amp (the older `U` also works) |
+| `A` `M` | Ammeter, Voltmeter |
+| `1`–`9` | Select, V-source, I-source, Resistor, Wire, Ground, Voltmeter, Ammeter, Delete (unchanged) |
+| `Esc` | Cancel the tool (and any half-placed part), back to Select; closes an open menu first |
+| `Delete` / `Backspace` | Delete the selected part |
+| `Ctrl+Z`, `Ctrl+Y` (or `Ctrl+Shift+Z`) | Undo, Redo |
+| `Ctrl+S`, `Ctrl+O` | Save the circuit, open a circuit file |
+| `Space` | Run / Stop the simulation. Holding Space and dragging still pans the grid (that does not toggle the simulation) |
+| `+` / `-` | Zoom in / out |
+| `Shift+R`, `F`, `T` | Rotate, flip polarity/direction, toggle the selected switch |
 
-## Main features
-
-- Add, move, rotate, flip, edit and delete components.
-- Undo and redo circuit edits.
-- Run and stop current-flow animation; toggle the switch while working.
-- Display node voltages, branch currents, component voltage and power.
-- Check Kirchhoff's Current Law (KCL), Kirchhoff's Voltage Law (KVL) and power balance.
-- View V-I information and step-by-step solver equations.
-- Select Auto or fixed display prefixes for voltage, current, resistance and power. This changes displayed numbers only; solver values remain in base SI units.
-- Save and open circuit files (JSON).
-- Export circuit diagrams and calculation reports as PNG or PDF.
-- Graphite, Light and Midnight themes.
-- Ten built-in circuits with expected results for practice and verification.
+Changed from the previous version: `R` used to rotate the selected part; it now selects the resistor tool, and rotating is `Shift+R` (or the Rotate button in Properties). `Ctrl+Enter` still runs the simulation.
 
 ## Test circuits
 
-1. Assignment reference: 12 V with two 1 kΩ resistors in series.
-2. Two resistors in parallel.
-3. Series-parallel resistor network.
-4. Current source with parallel resistors.
-5. Two voltage sources and three resistors.
-6. Closed switch, lamp and resistor.
-7. Open switch and two lamps.
-8. One forward-biased and one reverse-biased diode.
-9. Inverting op-amp amplifier.
-10. Non-inverting op-amp with output saturation.
+1. Reference: 12 V with two 1 kΩ in series → 6 mA
+2. Two resistors in parallel
+3. Series-parallel
+4. Current source into parallel resistors
+5. Two voltage sources and three resistors
+6. Closed switch and lamp
+7. Open switch and two lamps
+8. Forward and reversed diode
+9. Inverting op-amp amplifier (−10 V)
+10. Non-inverting op-amp that saturates at +12 V
 
-The expected values shown in the test menu are intended to be checked independently by hand. For the diode and op-amp tests, use the simplified models described above.
+Each one shows its hand-calculated expected result in the menu and in the Results tab.
+
+## Error handling and limits
+
+The simulator shows an error instead of a result for: no source, no ground, a shorted voltage source or a loop of ideal voltage sources/closed switches/ammeters, a node that has no path to ground but is driven by a current source or op-amp input, a conducting diode directly across a source, invalid property values, and an op-amp with positive feedback (latches/Schmitt triggers are not supported). A part cut off from ground that only touches resistors, lamps, an open switch or a blocking diode is solved with 0 current and a warning; its voltage is shown as undefined. The equivalent resistance is only shown for one source and no diode/op-amp. Maximum precision is double-precision floating point; results are rounded for display.
 
 ## Tests
 
-### Solver tests
-
-From the project root:
-
-```bash
-node tests/solver-tests.js
+```
+node tests/solver-tests.js                                  # solver, analysis, units, save/load (no dependencies)
+NODE_PATH=$(npm root -g) node tests/ui-tests.js             # browser tests; needs Playwright + Chromium
 ```
 
-In the reviewed archive, this test completed with **410 checks passed and 0 failed**. It covers the built-in test circuits, component models, error handling, unit display, save/load, random resistor networks compared with a separate Gaussian-elimination calculation, and diode-state checks.
+`solver-tests.js` checks all ten test circuits and every component against hand calculations, the error cases, an independent Gaussian-elimination solver on random resistor networks, and a brute-force check of diode states. `ui-tests.js` drives the real page: empty start-up, running every test circuit, placing parts by mouse, switch toggling, undo/redo, save/open, PNG/PDF exports, display units, themes, and every keyboard shortcut (including the Ctrl combinations, Space run/stop and pan, Esc, and typing in value fields).
 
-### Browser / UI tests
+## Files
 
-`tests/ui-tests.js` uses Playwright and Chromium. The script is included, but it could not be run in the review environment because the `playwright` package was not installed. To run it locally, install Playwright and its Chromium browser, then run:
-
-```bash
-npm install --save-dev playwright
-npx playwright install chromium
-node tests/ui-tests.js
-```
-
-Do not treat the UI tests as passed until this command completes successfully on your computer. The KCL/KVL assertion in `tests/ui-tests.js` has been tightened to require both checks to report a pass. The browser suite still needs to be run locally before its results can be claimed.
-
-## Project files
-
-- `code/index.html` — page structure.
-- `code/style.css` — layout, symbols and themes.
-- `code/app.js` — editor, circuit solver, analysis and interactions.
-- `tests/solver-tests.js` — automated solver checks.
-- `tests/ui-tests.js` — browser interaction tests (requires Playwright).
-- `PROMPTS.md` — development prompt log and results.
-
+- `code/index.html`, `code/style.css`, `code/app.js` — the application
+- `tests/` — automated tests
+- `PROMPTS.md` — prompts used during development
